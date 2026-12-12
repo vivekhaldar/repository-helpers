@@ -890,13 +890,6 @@ agent_review_head_review_is_clean() {
   agent_review_profile_review_is_empty "${body}"
 }
 
-# Which configured agent reviewed <head> (repository-helpers#742): prints "<agent><TAB><true|false>" (the
-# second field is whether that review is clean) for the agent with a completed review of the head,
-# trying the status agent first and then the other reviewers the repo enables. A clean review wins over an
-# earlier one with findings (a later reviewer's sign-off is not hidden); when none is clean, the first
-# reviewer is reported. Prints nothing when no agent has reviewed. The status agent is the quota-chain
-# pick, which is not necessarily the agent that reviewed: CodeRabbit can have reviewed a head while the
-# chain, with its quota exhausted, selected Copilot.
 # agent_review_human_review_by_any_agent <snapshot> <head> <repo> [pr] — inspects fresh current-head reviews
 # from every enabled reviewer in the repository (#968), independent of AGENT_REVIEW_AGENT. Disabled reviewers
 # (including the saved profile when agent review is disabled via agent-review-enabled=false or
