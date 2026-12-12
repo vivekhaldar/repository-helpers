@@ -323,4 +323,32 @@ assert_contains 'give-up on quota exhaustion over terminal delivery posts emaile
 assert_contains 'give-up on timeout over email delivery posts emailed=1' "$(give_up_run '' email)" 'give_up_emailed=1'
 assert_contains 'give-up on quota exhaustion over email delivery posts emailed=1' "$(give_up_run quota email)" 'give_up_emailed=1'
 
+printf '\n=== the config probe uses the loader options: allexport and pipefail ===\n'
+probe_run() {
+  local home_dir="$1"
+  # shellcheck disable=SC2016  # inner bash receives library paths as positional arguments
+  env -i PATH="${PATH}" HOME="${home_dir}" bash -c '
+    set -euo pipefail
+    source "$1"
+    source "$2"
+    agent_review_email_send_plain "test subject" "test body"
+  ' _ "${repo_root}/scripts/lib/agent-review" "${repo_root}/scripts/lib/agent-review-email" 2>&1
+}
+export_home="${work_dir}/export-dep-env-home"
+mkdir -p "${export_home}/.config"
+# shellcheck disable=SC2016  # the file must contain the literal command substitution
+printf 'DEP_UPDATER_SMTP_HOST=localhost\n[[ "$(printenv DEP_UPDATER_SMTP_HOST)" == localhost ]]\n' >"${export_home}/.config/dep-updater.env"
+rc=0
+out="$(probe_run "${export_home}")" || rc=$?
+assert_contains 'a config that relies on exported variables reaches the email requirements check' "${out}" 'AGENT_REVIEW_REPORT_TO is required'
+assert_not_contains 'a config that relies on exported variables passes the probe' "${out}" 'Could not load SMTP configuration'
+pipe_home="${work_dir}/pipefail-dep-env-home"
+mkdir -p "${pipe_home}/.config"
+# shellcheck disable=SC2016  # the file must contain the literal command substitution
+printf 'DEP_UPDATER_SMTP_HOST="$(false | :)"\n:\n' >"${pipe_home}/.config/dep-updater.env"
+rc=0
+out="$(probe_run "${pipe_home}")" || rc=$?
+assert_eq 'a failed pipeline in dep-updater.env exits 1 in auto mode' "${rc}" '1'
+assert_contains 'a failed pipeline in dep-updater.env reports config load failure' "${out}" 'Could not load SMTP configuration from'
+
 test_summary
