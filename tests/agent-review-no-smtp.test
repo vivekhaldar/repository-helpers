@@ -160,28 +160,28 @@ rc=0
 out="$(run_isolated "${stub_meta}"$'\nagent_review_email_complete the-hcma/example 42')" || rc=$?
 assert_eq 'agent_review_email_complete exits 0 without SMTP' "${rc}" '0'
 assert_contains 'complete prints PR summary to terminal' "${out}" 'PR #42 passed the copilot agent review loop.'
-assert_contains 'complete notes terminal delivery' "${out}" 'Printed complete summary for PR #42 to terminal (SMTP not configured)'
+assert_contains 'complete notes terminal delivery' "${out}" 'Printed complete summary for PR #42 to terminal (no email sent)'
 
 rc=0
 out="$(run_isolated "${stub_meta}"$'\nagent_review_email_max_rounds_complete the-hcma/example 42 3 3 0')" || rc=$?
 assert_eq 'agent_review_email_max_rounds_complete exits 0 without SMTP' "${rc}" '0'
 assert_contains 'max-rounds prints round count' "${out}" 'Rounds: 3 (cap 3)'
-assert_contains 'max-rounds notes terminal delivery' "${out}" 'Printed max-rounds summary for PR #42 to terminal (SMTP not configured)'
+assert_contains 'max-rounds notes terminal delivery' "${out}" 'Printed max-rounds summary for PR #42 to terminal (no email sent)'
 
 rc=0
 out="$(run_isolated "${stub_meta}"$'\nagent_review_email_idle_complete the-hcma/example 42 0 early')" || rc=$?
 assert_eq 'agent_review_email_idle_complete exits 0 without SMTP' "${rc}" '0'
-assert_contains 'idle-complete notes terminal delivery' "${out}" 'Printed idle-complete summary for PR #42 to terminal (SMTP not configured)'
+assert_contains 'idle-complete notes terminal delivery' "${out}" 'Printed idle-complete summary for PR #42 to terminal (no email sent)'
 
 rc=0
 out="$(run_isolated "${stub_meta}"$'\nagent_review_email_silent_signoff_complete the-hcma/example 42 0123456789abcdef0123456789abcdef01234567 900')" || rc=$?
 assert_eq 'agent_review_email_silent_signoff_complete exits 0 without SMTP' "${rc}" '0'
-assert_contains 'silent-signoff notes terminal delivery' "${out}" 'Printed silent-signoff summary for PR #42 to terminal (SMTP not configured)'
+assert_contains 'silent-signoff notes terminal delivery' "${out}" 'Printed silent-signoff summary for PR #42 to terminal (no email sent)'
 
 rc=0
 out="$(run_isolated "${stub_meta}"$'\nagent_review_email_loop_stopped the-hcma/example 42 6 TIMEOUT "timed out" "{}"')" || rc=$?
 assert_eq 'agent_review_email_loop_stopped exits 0 without SMTP' "${rc}" '0'
-assert_contains 'loop-stopped notes terminal delivery' "${out}" 'Printed loop-stopped summary for PR #42 to terminal (SMTP not configured)'
+assert_contains 'loop-stopped notes terminal delivery' "${out}" 'Printed loop-stopped summary for PR #42 to terminal (no email sent)'
 
 printf '\n=== CLI --no-email precedence and emailed=0 marker preservation ===\n'
 help_out="$(bash "${wait_script}" --help 2>&1)"
@@ -224,7 +224,7 @@ printf '\n=== email-failure completes without SMTP or report variables ===\n'
 rc=0
 out="$(run_isolated "${stub_meta}"$'\nagent_review_email_failure the-hcma/example 42 "stopped for test"')" || rc=$?
 assert_eq 'agent_review_email_failure exits 0 without SMTP' "${rc}" '0'
-assert_contains 'email-failure prints the terminal summary' "${out}" 'Printed loop-stopped summary for PR #42 to terminal (SMTP not configured)'
+assert_contains 'email-failure prints the terminal summary' "${out}" 'Printed loop-stopped summary for PR #42 to terminal (no email sent)'
 
 # Verify terminal loop-stopped delivery records emailed=0 so a later SMTP run still notifies.
 # shellcheck disable=SC2016  # inner bash stubs wait-for-agent-review helpers

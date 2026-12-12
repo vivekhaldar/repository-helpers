@@ -360,7 +360,7 @@ Merge: mergeStateStatus=${merge_state}"
   agent_review_email_send_plain \
     "PR approved after ${agent_id} review: ${agent_review_email_pr_title} (#${pr})" "${body}"
   if [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
-    printf 'Printed complete summary for PR #%s to terminal (SMTP not configured)\n' "${pr}" >&2
+    printf 'Printed complete summary for PR #%s to terminal (no email sent)\n' "${pr}" >&2
   else
     printf 'Sent complete email for PR #%s to %s\n' "${pr}" "${AGENT_REVIEW_REPORT_TO}" >&2
   fi
@@ -418,7 +418,7 @@ Merge: mergeStateStatus=${merge_state}"
 
   agent_review_email_send_plain "${subject}" "${body}"
   if [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
-    printf 'Printed idle-complete summary for PR #%s to terminal (SMTP not configured)\n' "${pr}" >&2
+    printf 'Printed idle-complete summary for PR #%s to terminal (no email sent)\n' "${pr}" >&2
   else
     printf 'Sent idle-complete email for PR #%s to %s\n' "${pr}" "${AGENT_REVIEW_REPORT_TO}" >&2
   fi
@@ -465,7 +465,7 @@ To change the cap, set AGENT_REVIEW_MAX_ROUNDS (0 means no cap) or the repo cust
 
   agent_review_email_send_plain "${subject}" "${body}" || return 1
   if [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
-    printf 'Printed max-rounds summary for PR #%s to terminal (SMTP not configured)\n' "${pr}" >&2
+    printf 'Printed max-rounds summary for PR #%s to terminal (no email sent)\n' "${pr}" >&2
   else
     printf 'Sent max-rounds email for PR #%s to %s\n' "${pr}" "${AGENT_REVIEW_REPORT_TO}" >&2
   fi
@@ -511,7 +511,7 @@ To change the wait, set AGENT_REVIEW_SILENT_SIGNOFF_S (0 turns it off)."
 
   agent_review_email_send_plain "${subject}" "${body}" || return 1
   if [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
-    printf 'Printed silent-signoff summary for PR #%s to terminal (SMTP not configured)\n' "${pr}" >&2
+    printf 'Printed silent-signoff summary for PR #%s to terminal (no email sent)\n' "${pr}" >&2
   else
     printf 'Sent silent-signoff email for PR #%s to %s\n' "${pr}" "${AGENT_REVIEW_REPORT_TO}" >&2
   fi
@@ -659,7 +659,7 @@ Please review manually on GitHub and re-run scripts/wait-for-agent-review loop -
     return 1
   fi
   if [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
-    printf 'Printed loop-stopped summary for PR #%s to terminal (SMTP not configured)\n' "${pr}" >&2
+    printf 'Printed loop-stopped summary for PR #%s to terminal (no email sent)\n' "${pr}" >&2
   else
     printf 'Sent loop-stopped email for PR #%s to %s\n' "${pr}" "${AGENT_REVIEW_REPORT_TO}" >&2
   fi
