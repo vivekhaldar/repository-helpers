@@ -104,7 +104,7 @@ Commands:
   list-human-threads [--pr N] [--repo OWNER/NAME]
   list-feedback [--pr N] [--repo OWNER/NAME]
   check [--pr N] [--repo OWNER/NAME]
-  complete [--pr N] [--repo OWNER/NAME]
+  complete [--pr N] [--repo OWNER/NAME] [--no-email]
   restack [--pr N] [--repo OWNER/NAME]
   resolve-thread --thread-id ID [--force]
   reply-thread --thread-id ID --body TEXT
@@ -113,9 +113,9 @@ Commands:
                  (--comment-id takes the numeric comment_id or the IC_<id> feedback_id; --review-id takes the numeric id or PRR_<id>)
   resolve-addressed [--pr N] [--repo OWNER/NAME]
   resolve-human-addressed [--pr N] [--repo OWNER/NAME]
-  email-failure [--pr N] [--repo OWNER/NAME] [--reason TEXT]
-  give-up [--pr N] [--repo OWNER/NAME] [--reason TEXT]
-  loop [--pr N] [--repo OWNER/NAME]
+  email-failure [--pr N] [--repo OWNER/NAME] [--reason TEXT] [--no-email]
+  give-up [--pr N] [--repo OWNER/NAME] [--reason TEXT] [--no-email]
+  loop [--pr N] [--repo OWNER/NAME] [--no-email]
   hold [--pr N] [--repo OWNER/NAME]
   release [--pr N] [--repo OWNER/NAME]
 
@@ -136,8 +136,11 @@ Environment:
                                          (default: ~/scratch/repository-helpers/bugbot-review-quota.env)
   AGENT_REVIEW_GITHUB_REPO      Default repo (OWNER/NAME; else git remote origin)
   AGENT_REVIEW_PR_NUMBER        Default PR number when --pr is omitted
-  AGENT_REVIEW_REPORT_TO        Operator email recipient (required for complete/email-failure)
-  AGENT_REVIEW_REPORT_FROM      Email sender (required for complete/email-failure)
+  AGENT_REVIEW_REPORT_TO        Operator email recipient (when SMTP is configured)
+  AGENT_REVIEW_REPORT_FROM      Email sender (when SMTP is configured)
+  AGENT_REVIEW_NOTIFY           Notification mode: auto (default: terminal summary when SMTP is unconfigured,
+                                strict email when any SMTP/report var is set), stdout (always terminal), or
+                                email (always require SMTP); --no-email sets AGENT_REVIEW_NOTIFY=stdout
   AGENT_REVIEW_CYCLE_TIMEOUT    Legacy idle dwell (default: 15m); loop completes early when nothing is outstanding
   AGENT_REVIEW_PR_TIMEOUT       Non-convergence cap while review cycles keep iterating (default: 12h)
   AGENT_REVIEW_CI_STUCK_AFTER_S Seconds the loop has seen CI pending on the current head before it looks
@@ -525,6 +528,9 @@ agent_review_loop_notify_stopped() {
   if ! agent_review_email_loop_stopped \
       "${repo}" "${pr}" "${exit_code}" "${reason_code}" "${reason_detail}" "${context_json}" "${stop_head}"; then
     printf 'wait-for-agent-review: loop-stopped email failed (continuing with PR comment)\n' >&2
+    emailed=0
+  elif [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
+    # Terminal delivery did not email the operator; keep emailed=0 so a later SMTP run still notifies.
     emailed=0
   fi
   if ! agent_review_post_loop_stopped_comment \
@@ -1174,8 +1180,17 @@ cmd_complete() {
   fi
   # Do not gh-approve: the authenticated operator often authors the PR, and GitHub
   # rejects self-approvals. Merge remains an explicit operator step (merge-it).
-  agent_review_email_complete "${repo}" "${pr}"
-  printf 'Agent review complete on PR #%s — emailed operator (no self-approve)\n' "${pr}" >&2
+  # A failed delivery (for example a closed stderr in terminal mode) must not end as a completed review.
+  if ! agent_review_email_complete "${repo}" "${pr}"; then
+    agent_review_die "could not notify the operator that PR #${pr} is complete; not completing silently"
+  fi
+  # Keep the status line wording when a custom email stub is in use or SMTP is configured; only switch
+  # when agent_review_email_send_plain actually routed to terminal output.
+  if [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
+    printf 'Agent review complete on PR #%s — printed summary to terminal (no self-approve)\n' "${pr}" >&2
+  else
+    printf 'Agent review complete on PR #%s — emailed operator (no self-approve)\n' "${pr}" >&2
+  fi
 }
 
 cmd_resolve_thread() {
@@ -1520,11 +1535,15 @@ cmd_give_up() {
         "${repo}" "${pr}" 7 QUOTA_EXHAUSTED "${reason}" '{}' "${stop_head}"; then
       printf 'wait-for-agent-review: give-up email failed (continuing with PR comment)\n' >&2
       emailed=0
+    elif [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
+      emailed=0
     fi
   else
     if ! agent_review_email_loop_stopped \
         "${repo}" "${pr}" 6 TIMEOUT "${reason}" '{}' "${stop_head}"; then
       printf 'wait-for-agent-review: give-up email failed (continuing with PR comment)\n' >&2
+      emailed=0
+    elif [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
       emailed=0
     fi
   fi
@@ -2144,7 +2163,8 @@ cmd_loop_watchdog_report_unposted() {
     "${head:0:7}" "${pr}" "${why}" "${late_s}" >&2
   if (( stall_s > 0 && late_s >= stall_s )) && [[ "${cmd_loop_stall_notified_head:-}" != "${head}" ]]; then
     cmd_loop_stall_notified_head="${head}"
-    # The email helper dies when SMTP is not configured; a subshell keeps that from ending the loop.
+    # The email helper dies on a partial or unreadable SMTP configuration (and on AGENT_REVIEW_NOTIFY=email without
+    # one); with no SMTP settings at all it prints to the terminal. A subshell keeps a die from ending the loop.
     ( agent_review_email_send_plain \
       "PR agent review stalled: no CodeRabbit ask for head ${head:0:7} (#${pr})" \
       "The review loop on ${repo}#${pr} is ${late_s}s past CodeRabbit's cooldown (${retry_after}) plus ${grace_s}s grace and the full-review ask for head ${head} could not be posted (${why}). Check the loop log and ask by hand with: gh pr comment ${pr} --repo ${repo} --body '@coderabbitai full review'" ) \
@@ -2894,13 +2914,25 @@ cmd_complete_idle() {
     return 2
   fi
   # No gh self-approve — email only; merge stays an explicit operator step.
-  agent_review_email_idle_complete "${repo}" "${pr}" "${idle_s}" "${mode}"
+  if ! agent_review_email_idle_complete "${repo}" "${pr}" "${idle_s}" "${mode}"; then
+    agent_review_die "could not notify the operator that the review cycle on PR #${pr} is complete; not completing silently"
+  fi
   if [[ "${mode}" == 'early' ]]; then
-    printf 'PR #%s review cycle complete (nothing outstanding; emailed operator, no self-approve)\n' \
-      "${pr}" >&2
+    if [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
+      printf 'PR #%s review cycle complete (nothing outstanding; printed summary to terminal, no self-approve)\n' \
+        "${pr}" >&2
+    else
+      printf 'PR #%s review cycle complete (nothing outstanding; emailed operator, no self-approve)\n' \
+        "${pr}" >&2
+    fi
   else
-    printf 'PR #%s review cycle complete (idle %ss; emailed operator, no self-approve)\n' \
-      "${pr}" "${idle_s}" >&2
+    if [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
+      printf 'PR #%s review cycle complete (idle %ss; printed summary to terminal, no self-approve)\n' \
+        "${pr}" "${idle_s}" >&2
+    else
+      printf 'PR #%s review cycle complete (idle %ss; emailed operator, no self-approve)\n' \
+        "${pr}" "${idle_s}" >&2
+    fi
   fi
   return 0
 }
@@ -2928,8 +2960,13 @@ cmd_complete_max_rounds() {
   if ! agent_review_email_max_rounds_complete "${repo}" "${pr}" "${rounds}" "${max_rounds}" "${signed_off}"; then
     agent_review_die "could not email the operator about the round cap on PR #${pr}; not completing silently"
   fi
-  printf 'PR #%s review loop complete at the round cap (%s of %s rounds; emailed operator, no self-approve)\n' \
-    "${pr}" "${rounds}" "${max_rounds}" >&2
+  if [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
+    printf 'PR #%s review loop complete at the round cap (%s of %s rounds; printed summary to terminal, no self-approve)\n' \
+      "${pr}" "${rounds}" "${max_rounds}" >&2
+  else
+    printf 'PR #%s review loop complete at the round cap (%s of %s rounds; emailed operator, no self-approve)\n' \
+      "${pr}" "${rounds}" "${max_rounds}" >&2
+  fi
 }
 
 
@@ -3064,8 +3101,13 @@ cmd_loop_complete_on_silent_reviewer() {
   fi
   printf 'NOTE: AGENT_REVIEW_SILENT_SIGNOFF pr=#%s repo=%s head=%s waited_s=%s limit_s=%s reason=silent-signoff\n' \
     "${pr}" "${repo}" "${head:0:7}" "${waited}" "${limit}" >&2
-  printf 'PR #%s review loop complete: reviewer silent for %ss (emailed operator, no self-approve)\n' \
-    "${pr}" "${waited}" >&2
+  if [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
+    printf 'PR #%s review loop complete: reviewer silent for %ss (printed summary to terminal, no self-approve)\n' \
+      "${pr}" "${waited}" >&2
+  else
+    printf 'PR #%s review loop complete: reviewer silent for %ss (emailed operator, no self-approve)\n' \
+      "${pr}" "${waited}" >&2
+  fi
 }
 
 # cmd_loop_restack_at_cap <repo> <pr> — restacks a capped head that is BEHIND its base. Returns 0 when it was
@@ -3560,7 +3602,7 @@ cmd_loop() {
     run_command "cmd_loop remove check stdout tempfile" rm --force "${check_stdout_file}"
     case "${check_exit}" in
       0)
-        cmd_complete "${repo}" "${pr}"
+        cmd_complete "${repo}" "${pr}" || return $?
         return 0
         ;;
       3)
@@ -3731,7 +3773,7 @@ cmd_loop() {
 main() {
   local cmd="${1:-}"
   shift || true
-  local confirm_clean=0 repo_arg='' pr_arg='' timeout_arg='' interval_arg='' thread_id='' comment_id='' review_id='' reason='' body='' force_resolve=0
+  local confirm_clean=0 no_email=0 repo_arg='' pr_arg='' timeout_arg='' interval_arg='' thread_id='' comment_id='' review_id='' reason='' body='' force_resolve=0
 
   # One-time tool preflight (issue #644) — fail before subcommand noise.
   if [[ -n "${cmd}" && "${cmd}" != '-h' && "${cmd}" != '--help' && "${cmd}" != 'help' ]]; then
@@ -3790,6 +3832,10 @@ main() {
         force_resolve=1
         shift
         ;;
+      --no-email)
+        no_email=1
+        shift
+        ;;
       --reason)
         reason="$(agent_review_require_option_value --reason "${2:-}")"
         shift 2
@@ -3820,6 +3866,10 @@ main() {
   esac
 
   agent_review_load_env
+  if [[ "${no_email}" == '1' ]]; then
+    AGENT_REVIEW_NOTIFY=stdout
+    export AGENT_REVIEW_NOTIFY
+  fi
   agent_review_load_agent_profile
 
   case "${cmd}" in

@@ -2,6 +2,44 @@
 # agent-review-email — operator notifications for wait-for-agent-review.
 # shellcheck disable=SC2016  # jq filter strings use single quotes
 
+# agent_review_email_should_use_terminal — returns 0 when notifications should be printed to the terminal
+# instead of sent via SMTP (repository-helpers#966).
+#   - AGENT_REVIEW_NOTIFY=stdout (or --no-email): always terminal output.
+#   - AGENT_REVIEW_NOTIFY=email: always require SMTP and fail closed if misconfigured.
+#   - AGENT_REVIEW_NOTIFY=auto (default): use terminal output when no report or SMTP settings
+#     (AGENT_REVIEW_REPORT_TO, AGENT_REVIEW_REPORT_FROM, DEP_UPDATER_SMTP_HOST/PORT/USER/PASSWORD/TLS,
+#     DEP_UPDATER_USE_SENDMAIL) are configured; if any one is set, treat email as explicitly configured
+#     and fail closed via agent_review_email_require_config.
+agent_review_email_should_use_terminal() {
+  local mode="${AGENT_REVIEW_NOTIFY:-auto}"
+
+  case "${mode}" in
+    stdout)
+      return 0
+      ;;
+    email)
+      return 1
+      ;;
+    auto|'')
+      agent_review_email_load_smtp
+      if [[ -z "${AGENT_REVIEW_REPORT_TO:-}" \
+        && -z "${AGENT_REVIEW_REPORT_FROM:-}" \
+        && -z "${DEP_UPDATER_SMTP_HOST:-}" \
+        && -z "${DEP_UPDATER_SMTP_PORT:-}" \
+        && -z "${DEP_UPDATER_SMTP_USER:-}" \
+        && -z "${DEP_UPDATER_SMTP_PASSWORD:-}" \
+        && -z "${DEP_UPDATER_SMTP_TLS:-}" \
+        && -z "${DEP_UPDATER_USE_SENDMAIL:-}" ]]; then
+        return 0
+      fi
+      return 1
+      ;;
+    *)
+      agent_review_die "AGENT_REVIEW_NOTIFY must be auto, email, or stdout (got '${mode}')"
+      ;;
+  esac
+}
+
 agent_review_email_require_config() {
   if [[ -z "${AGENT_REVIEW_REPORT_TO:-}" ]]; then
     agent_review_die 'AGENT_REVIEW_REPORT_TO is required (set in ~/.config/agent-review.env)'
@@ -17,16 +55,39 @@ agent_review_email_require_config() {
 agent_review_email_load_smtp() {
   local dep_env="${HOME}/.config/dep-updater.env"
   local allexport_was_on=0
+  # Source the file once per process: auto mode loads it for the terminal check and again for sending, and a
+  # config with `readonly DEP_UPDATER_SMTP_HOST=...` fails on the second load.
+  if [[ "${agent_review_email_smtp_loaded_from:-}" == "${dep_env}" ]]; then
+    return 0
+  fi
   if [[ -f "${dep_env}" ]]; then
     if [[ $- == *a* ]]; then
       allexport_was_on=1
     fi
+    # Check the file in a child shell first: `if ! source` (and the auto-mode predicate that calls this) runs
+    # without errexit, so a failing command partway through the file would be ignored here. The child uses the
+    # loader's options (errexit, allexport, nounset, pipefail), so a syntax error, a failing line, a failed
+    # pipeline or an unset variable fails closed instead of loading a partial configuration, and a file that
+    # relies on exported variables is not rejected.
+    # Trade-off: the file runs twice (probe, then this shell), so it must be idempotent, as a plain
+    # export-style config is. The runner records the probe's output for diagnosis and, with --probe, keeps the
+    # expected failure out of its failure reports.
+    if ! runner_exec "agent-review dep-updater.env probe" --probe -- \
+      bash -c 'set -eauo pipefail; source "$1"' _ "${dep_env}"; then
+      agent_review_die "Could not load SMTP configuration from ${dep_env}"
+    fi
     set -a
     # shellcheck disable=SC1090  # dep-updater env path is runtime-only
-    source "${dep_env}"
+    if ! source "${dep_env}"; then
+      if [[ $allexport_was_on -eq 0 ]]; then
+        set +a
+      fi
+      agent_review_die "Could not load SMTP configuration from ${dep_env}"
+    fi
     if [[ $allexport_was_on -eq 0 ]]; then
       set +a
     fi
+    agent_review_email_smtp_loaded_from="${dep_env}"
   fi
 }
 
@@ -35,14 +96,20 @@ agent_review_email_send_plain() {
   local -r body="$2"
   local from_addr to_addr
 
+  if agent_review_email_should_use_terminal; then
+    agent_review_email_last_transport='terminal'
+    printf '=== %s ===\n%s\n' "${subject}" "${body}" >&2 || return 1
+    return 0
+  fi
+  agent_review_email_last_transport='email'
   agent_review_email_load_smtp
   agent_review_email_require_config
   from_addr="${AGENT_REVIEW_REPORT_FROM}"
   to_addr="${AGENT_REVIEW_REPORT_TO}"
 
-  # shellcheck disable=SC1091  # shared email helpers sourced at runtime from scripts/lib
+  # shellcheck disable=SC1091  # shared email helpers are sourced at runtime from scripts/lib
   source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/email-multipart"
-  # shellcheck disable=SC1091  # shared email helpers sourced at runtime from scripts/lib
+  # shellcheck disable=SC1091  # shared email helpers are sourced at runtime from scripts/lib
   source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/smtp-mail"
 
   repo_helpers_email_write_multipart "${to_addr}" "${from_addr}" "${from_addr}" "${subject}" "${body}" "agent-review" \
@@ -295,8 +362,12 @@ Action: PR approved via gh as ${gh_user}.
 Merge: mergeStateStatus=${merge_state}"
 
   agent_review_email_send_plain \
-    "PR approved after ${agent_id} review: ${agent_review_email_pr_title} (#${pr})" "${body}"
-  printf 'Sent complete email for PR #%s to %s\n' "${pr}" "${AGENT_REVIEW_REPORT_TO}" >&2
+    "PR approved after ${agent_id} review: ${agent_review_email_pr_title} (#${pr})" "${body}" || return 1
+  if [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
+    printf 'Printed complete summary for PR #%s to terminal (no email sent)\n' "${pr}" >&2
+  else
+    printf 'Sent complete email for PR #%s to %s\n' "${pr}" "${AGENT_REVIEW_REPORT_TO}" >&2
+  fi
 }
 
 agent_review_email_idle_complete() {
@@ -349,8 +420,12 @@ Action: PR approved via gh as ${gh_user} when merge checks pass.
 Merge: mergeStateStatus=${merge_state}"
   fi
 
-  agent_review_email_send_plain "${subject}" "${body}"
-  printf 'Sent idle-complete email for PR #%s to %s\n' "${pr}" "${AGENT_REVIEW_REPORT_TO}" >&2
+  agent_review_email_send_plain "${subject}" "${body}" || return 1
+  if [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
+    printf 'Printed idle-complete summary for PR #%s to terminal (no email sent)\n' "${pr}" >&2
+  else
+    printf 'Sent idle-complete email for PR #%s to %s\n' "${pr}" "${AGENT_REVIEW_REPORT_TO}" >&2
+  fi
 }
 
 # The review loop stopped at its round cap (repository-helpers#861): CI is green and nothing is unanswered, but
@@ -393,7 +468,11 @@ Action: none posted; the PR is not approved. Merge stays an explicit operator st
 To change the cap, set AGENT_REVIEW_MAX_ROUNDS (0 means no cap) or the repo custom property agent-review-max-rounds."
 
   agent_review_email_send_plain "${subject}" "${body}" || return 1
-  printf 'Sent max-rounds email for PR #%s to %s\n' "${pr}" "${AGENT_REVIEW_REPORT_TO}" >&2
+  if [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
+    printf 'Printed max-rounds summary for PR #%s to terminal (no email sent)\n' "${pr}" >&2
+  else
+    printf 'Sent max-rounds email for PR #%s to %s\n' "${pr}" "${AGENT_REVIEW_REPORT_TO}" >&2
+  fi
 }
 
 # The review loop accepted a head whose reviewer stayed silent (repository-helpers#934): the reviewer reviewed the head,
@@ -435,7 +514,11 @@ Action: none posted; the PR is not approved. Merge stays an explicit operator st
 To change the wait, set AGENT_REVIEW_SILENT_SIGNOFF_S (0 turns it off)."
 
   agent_review_email_send_plain "${subject}" "${body}" || return 1
-  printf 'Sent silent-signoff email for PR #%s to %s\n' "${pr}" "${AGENT_REVIEW_REPORT_TO}" >&2
+  if [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
+    printf 'Printed silent-signoff summary for PR #%s to terminal (no email sent)\n' "${pr}" >&2
+  else
+    printf 'Sent silent-signoff email for PR #%s to %s\n' "${pr}" "${AGENT_REVIEW_REPORT_TO}" >&2
+  fi
 }
 
 agent_review_loop_stop_subject_short() {
@@ -579,7 +662,11 @@ Please review manually on GitHub and re-run scripts/wait-for-agent-review loop -
   if ! agent_review_email_send_plain "${subject}" "${body}"; then
     return 1
   fi
-  printf 'Sent loop-stopped email for PR #%s to %s\n' "${pr}" "${AGENT_REVIEW_REPORT_TO}" >&2
+  if [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
+    printf 'Printed loop-stopped summary for PR #%s to terminal (no email sent)\n' "${pr}" >&2
+  else
+    printf 'Sent loop-stopped email for PR #%s to %s\n' "${pr}" "${AGENT_REVIEW_REPORT_TO}" >&2
+  fi
 }
 
 agent_review_email_failure() {

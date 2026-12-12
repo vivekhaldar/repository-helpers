@@ -1,0 +1,424 @@
+#!/usr/bin/env bash
+# Tests for no-SMTP / interactive terminal completion in wait-for-agent-review (repository-helpers#966):
+# - auto mode (default) prints terminal summaries and exits 0 when SMTP / agent-review.env is absent;
+# - partial or explicit SMTP configuration (or AGENT_REVIEW_NOTIFY=email) still fails closed;
+# - AGENT_REVIEW_NOTIFY=stdout and --no-email force terminal output even when SMTP variables are set;
+# - the email helpers behind complete, max-rounds, idle, silent sign-off and loop-stopped notifications
+#   complete cleanly without SMTP, and the give-up and loop-stopped paths record emailed=0 for terminal delivery
+#   (the cmd_* status lines that choose the wording are not run end to end here).
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="$(cd "${script_dir}/.." && pwd)"
+readonly script_dir repo_root
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+test_init
+
+assert_eq() {
+  local label="$1" actual="$2" expected="$3"
+  if [[ "${actual}" == "${expected}" ]]; then
+    pass_case "${label}"
+  else
+    printf '  expected [%s], got [%s]\n' "${expected}" "${actual}" >&2
+    fail_case "${label}"
+  fi
+}
+
+work_dir="$(mktemp -d)"
+trap 'rm -rf "${work_dir}"' EXIT
+
+email_lib="${repo_root}/scripts/lib/agent-review-email"
+wait_script="${repo_root}/scripts/wait-for-agent-review"
+
+# Run a bash snippet with HOME pointed at an empty directory (no ~/.config/agent-review.env or
+# ~/.config/dep-updater.env) and all SMTP / report variables cleared unless explicitly provided.
+run_isolated() {
+  local snippet="$1"
+  shift
+  local empty_home="${work_dir}/home"
+  mkdir -p "${empty_home}"
+  # shellcheck disable=SC2016  # inner bash expands $1/$2 and $* at runtime
+  env -i \
+    PATH="${PATH}" \
+    HOME="${empty_home}" \
+    "$@" \
+    bash -c '
+      set -euo pipefail
+      agent_review_die() { printf "ERROR: %s\n" "$*" >&2; exit 1; }
+      agent_review_require_cmd() { :; }
+      # shellcheck disable=SC1090
+      source "$1"
+      eval "$2"
+    ' _ "${email_lib}" "${snippet}" 2>&1
+}
+
+printf '\n=== auto mode without SMTP routes notifications to terminal and exits 0 ===\n'
+rc=0
+# shellcheck disable=SC2016  # snippet is evaluated inside the isolated subshell
+out="$(run_isolated '
+  agent_review_email_send_plain "PR review loop done" "Summary body line"
+  printf "transport=%s\n" "${agent_review_email_last_transport}"
+')" || rc=$?
+assert_eq 'send_plain exits 0 when SMTP is completely unconfigured' "${rc}" '0'
+assert_contains 'prints subject header to terminal' "${out}" '=== PR review loop done ==='
+assert_contains 'prints body to terminal' "${out}" 'Summary body line'
+assert_contains 'records terminal transport' "${out}" 'transport=terminal'
+
+printf '\n=== partial or explicit SMTP config still fails closed ===\n'
+rc=0
+out="$(run_isolated '
+  agent_review_email_send_plain "Subject" "Body"
+' AGENT_REVIEW_REPORT_TO=ops@example.test)" || rc=$?
+assert_eq 'partial SMTP config (only REPORT_TO) fails closed with exit 1' "${rc}" '1'
+assert_contains 'names missing AGENT_REVIEW_REPORT_FROM' "${out}" 'AGENT_REVIEW_REPORT_FROM is required'
+
+rc=0
+out="$(run_isolated '
+  agent_review_email_send_plain "Subject" "Body"
+' AGENT_REVIEW_REPORT_TO=ops@example.test AGENT_REVIEW_REPORT_FROM=bot@example.test)" || rc=$?
+assert_eq 'partial SMTP config (missing SMTP_HOST) fails closed with exit 1' "${rc}" '1'
+assert_contains 'names missing DEP_UPDATER_SMTP_HOST' "${out}" 'DEP_UPDATER_SMTP_HOST is required'
+
+rc=0
+out="$(run_isolated '
+  agent_review_email_send_plain "Subject" "Body"
+' DEP_UPDATER_SMTP_USER=botuser)" || rc=$?
+assert_eq 'partial SMTP config (only SMTP_USER) fails closed with exit 1' "${rc}" '1'
+assert_contains 'SMTP_USER partial config names missing REPORT_TO' "${out}" 'AGENT_REVIEW_REPORT_TO is required'
+
+rc=0
+out="$(run_isolated '
+  agent_review_email_send_plain "Subject" "Body"
+' DEP_UPDATER_SMTP_PORT=587)" || rc=$?
+assert_eq 'partial SMTP config (only SMTP_PORT) fails closed with exit 1' "${rc}" '1'
+assert_contains 'SMTP_PORT partial config names missing REPORT_TO' "${out}" 'AGENT_REVIEW_REPORT_TO is required'
+
+rc=0
+out="$(run_isolated '
+  agent_review_email_send_plain "Subject" "Body"
+' DEP_UPDATER_USE_SENDMAIL=1)" || rc=$?
+assert_eq 'partial SMTP config (only USE_SENDMAIL) fails closed with exit 1' "${rc}" '1'
+assert_contains 'USE_SENDMAIL partial config names missing REPORT_TO' "${out}" 'AGENT_REVIEW_REPORT_TO is required'
+
+rc=0
+out="$(run_isolated '
+  agent_review_email_send_plain "Subject" "Body"
+' AGENT_REVIEW_NOTIFY=email)" || rc=$?
+assert_eq 'AGENT_REVIEW_NOTIFY=email fails closed when unconfigured' "${rc}" '1'
+assert_contains 'names missing AGENT_REVIEW_REPORT_TO in email mode' "${out}" 'AGENT_REVIEW_REPORT_TO is required'
+
+rc=0
+out="$(run_isolated '
+  agent_review_email_send_plain "Subject" "Body"
+' AGENT_REVIEW_NOTIFY=bogus)" || rc=$?
+assert_eq 'invalid AGENT_REVIEW_NOTIFY exits 1' "${rc}" '1'
+assert_contains 'invalid AGENT_REVIEW_NOTIFY names allowed values' "${out}" 'AGENT_REVIEW_NOTIFY must be auto, email, or stdout'
+
+printf '\n=== AGENT_REVIEW_NOTIFY=stdout forces terminal output even with partial SMTP vars ===\n'
+rc=0
+out="$(run_isolated '
+  agent_review_email_send_plain "Forced stdout" "Checklist ok"
+' AGENT_REVIEW_NOTIFY=stdout AGENT_REVIEW_REPORT_TO=ops@example.test)" || rc=$?
+assert_eq 'stdout mode exits 0 even with partial SMTP vars' "${rc}" '0'
+assert_contains 'stdout mode prints subject' "${out}" '=== Forced stdout ==='
+assert_contains 'stdout mode prints body' "${out}" 'Checklist ok'
+
+printf '\n=== completion and stop helpers succeed without SMTP ===\n'
+# shellcheck disable=SC2016  # function definitions expand $2/$@ inside the isolated subshell
+stub_meta='
+  agent_review_email_read_pr_meta() {
+    agent_review_email_pr_title="fix(test): example"
+    agent_review_email_pr_url="https://github.com/the-hcma/example/pull/$2"
+  }
+  agent_review_email_gh_user_login() { printf "dev"; }
+  agent_review_email_reviewers_list() { printf "copilot"; }
+  agent_review_email_merge_state_status() { printf "CLEAN"; }
+  agent_review_quota_summary_for_email() { printf "ok"; }
+  agent_review_email_work_complete_checklist() {
+    printf "%s\n" \
+      "Work complete (verified at email time):" \
+      "  Feedback stats: 0" \
+      "  Pending feedback (threads + PR comments + review bodies): 0" \
+      "  Open review threads needing action: 0" \
+      "  Copilot review request: delivered on current head" \
+      "  Bugbot check workflow: not enabled" \
+      "  CodeRabbit workflow: not enabled" \
+      "  Required CI: success"
+  }
+  agent_review_loop_stopped_head() { printf "0123456789abcdef0123456789abcdef01234567"; }
+  agent_review_loop_stopped_already_posted() { return 1; }
+  ar_runner_jq_file() {
+    local _label="$1" _json="$2"
+    shift 2
+    jq "$@" <<<"${_json}"
+  }
+'
+
+rc=0
+out="$(run_isolated "${stub_meta}"$'\nagent_review_email_complete the-hcma/example 42')" || rc=$?
+assert_eq 'agent_review_email_complete exits 0 without SMTP' "${rc}" '0'
+assert_contains 'complete prints PR summary to terminal' "${out}" 'PR #42 passed the copilot agent review loop.'
+assert_contains 'complete notes terminal delivery' "${out}" 'Printed complete summary for PR #42 to terminal (no email sent)'
+
+rc=0
+out="$(run_isolated "${stub_meta}"$'\nagent_review_email_max_rounds_complete the-hcma/example 42 3 3 0')" || rc=$?
+assert_eq 'agent_review_email_max_rounds_complete exits 0 without SMTP' "${rc}" '0'
+assert_contains 'max-rounds prints round count' "${out}" 'Rounds: 3 (cap 3)'
+assert_contains 'max-rounds notes terminal delivery' "${out}" 'Printed max-rounds summary for PR #42 to terminal (no email sent)'
+
+rc=0
+out="$(run_isolated "${stub_meta}"$'\nagent_review_email_idle_complete the-hcma/example 42 0 early')" || rc=$?
+assert_eq 'agent_review_email_idle_complete exits 0 without SMTP' "${rc}" '0'
+assert_contains 'idle-complete notes terminal delivery' "${out}" 'Printed idle-complete summary for PR #42 to terminal (no email sent)'
+
+rc=0
+out="$(run_isolated "${stub_meta}"$'\nagent_review_email_silent_signoff_complete the-hcma/example 42 0123456789abcdef0123456789abcdef01234567 900')" || rc=$?
+assert_eq 'agent_review_email_silent_signoff_complete exits 0 without SMTP' "${rc}" '0'
+assert_contains 'silent-signoff notes terminal delivery' "${out}" 'Printed silent-signoff summary for PR #42 to terminal (no email sent)'
+
+rc=0
+out="$(run_isolated "${stub_meta}"$'\nagent_review_email_loop_stopped the-hcma/example 42 6 TIMEOUT "timed out" "{}"')" || rc=$?
+assert_eq 'agent_review_email_loop_stopped exits 0 without SMTP' "${rc}" '0'
+assert_contains 'loop-stopped notes terminal delivery' "${out}" 'Printed loop-stopped summary for PR #42 to terminal (no email sent)'
+
+printf '\n=== CLI --no-email precedence and emailed=0 marker preservation ===\n'
+help_out="$(bash "${wait_script}" --help 2>&1)"
+assert_contains '--help documents --no-email on loop' "${help_out}" 'loop [--pr N] [--repo OWNER/NAME] [--no-email]'
+assert_contains '--help documents --no-email on complete' "${help_out}" 'complete [--pr N] [--repo OWNER/NAME] [--no-email]'
+assert_contains '--help documents AGENT_REVIEW_NOTIFY' "${help_out}" 'AGENT_REVIEW_NOTIFY'
+
+# Verify --no-email overrides AGENT_REVIEW_NOTIFY=email from AGENT_REVIEW_ENV_FILE.
+cfg_file="${work_dir}/agent-review-email.env"
+cat >"${cfg_file}" <<'EOF'
+AGENT_REVIEW_NOTIFY=email
+EOF
+# Drive the real main with --no-email: the env file says email, the flag must still win.
+# shellcheck disable=SC2016  # inner bash sources the script and stubs the command handler
+precedence_out="$(
+  env -i PATH="${PATH}" HOME="${work_dir}/home" AGENT_REVIEW_ENV_FILE="${cfg_file}" bash -c '
+    set -euo pipefail
+    source "$1"
+    agent_review_resolve_repo() { printf "the-hcma/example"; }
+    agent_review_resolve_pr() { printf "42"; }
+    agent_review_email_failure() { printf "notify=%s\n" "${AGENT_REVIEW_NOTIFY}"; }
+    main email-failure --pr 42 --repo the-hcma/example "$2"
+  ' _ "${wait_script}" --no-email 2>&1
+)"
+assert_contains '--no-email overrides AGENT_REVIEW_NOTIFY=email from env file' "${precedence_out}" 'notify=stdout'
+# shellcheck disable=SC2016  # inner bash sources the script and stubs the command handler
+without_flag_out="$(
+  env -i PATH="${PATH}" HOME="${work_dir}/home" AGENT_REVIEW_ENV_FILE="${cfg_file}" bash -c '
+    set -euo pipefail
+    source "$1"
+    agent_review_resolve_repo() { printf "the-hcma/example"; }
+    agent_review_resolve_pr() { printf "42"; }
+    agent_review_email_failure() { printf "notify=%s\n" "${AGENT_REVIEW_NOTIFY}"; }
+    main email-failure --pr 42 --repo the-hcma/example
+  ' _ "${wait_script}" 2>&1
+)"
+assert_contains 'the env file keeps AGENT_REVIEW_NOTIFY=email without --no-email' "${without_flag_out}" 'notify=email'
+
+printf '\n=== email-failure completes without SMTP or report variables ===\n'
+rc=0
+out="$(run_isolated "${stub_meta}"$'\nagent_review_email_failure the-hcma/example 42 "stopped for test"')" || rc=$?
+assert_eq 'agent_review_email_failure exits 0 without SMTP' "${rc}" '0'
+assert_contains 'email-failure prints the terminal summary' "${out}" 'Printed loop-stopped summary for PR #42 to terminal (no email sent)'
+
+# Verify terminal loop-stopped delivery records emailed=0 so a later SMTP run still notifies.
+# shellcheck disable=SC2016  # inner bash stubs wait-for-agent-review helpers
+marker_out="$(
+  env -i PATH="${PATH}" HOME="${work_dir}/home" bash -c '
+    set -euo pipefail
+    # Extract agent_review_loop_notify_stopped and verify it sets emailed=0 on terminal transport.
+    eval "$(awk "/^agent_review_loop_notify_stopped\\(\\)/,/^}/" "$1")"
+    agent_review_loop_stop_reason_code="TIMEOUT"
+    agent_review_loop_stop_reason_detail="timed out"
+    agent_review_loop_status_context_json() { printf "{}"; }
+    agent_review_require_cmd() { :; }
+    agent_review_loop_stopped_head() { printf "deadbeef"; }
+    agent_review_email_loop_stopped() { agent_review_email_last_transport="terminal"; return 0; }
+    agent_review_post_loop_stopped_comment() { printf "posted_emailed=%s\n" "$6"; }
+    agent_review_loop_notify_stopped the-hcma/example 42 6
+  ' _ "${wait_script}" 2>&1
+)"
+assert_contains 'terminal loop-stopped notification posts emailed=0' "${marker_out}" 'posted_emailed=0'
+
+printf '\n=== malformed ~/.config/dep-updater.env fails closed in auto mode ===\n'
+bad_home="${work_dir}/bad-dep-env-home"
+mkdir -p "${bad_home}/.config"
+printf 'if then broken\nDEP_UPDATER_SMTP_HOST=smtp.example.com\n' >"${bad_home}/.config/dep-updater.env"
+rc=0
+# shellcheck disable=SC2016  # inner bash receives library paths as positional arguments
+out="$(
+  env -i PATH="${PATH}" HOME="${bad_home}" bash -c '
+    set -euo pipefail
+    source "$1"
+    source "$2"
+    agent_review_email_send_plain "test subject" "test body"
+  ' _ "${repo_root}/scripts/lib/agent-review" "${repo_root}/scripts/lib/agent-review-email" 2>&1
+)" || rc=$?
+assert_eq 'malformed dep-updater.env exits 1 in auto mode' "${rc}" '1'
+assert_contains 'malformed dep-updater.env reports config load failure' "${out}" 'Could not load SMTP configuration from'
+
+printf '\n=== dep-updater.env with readonly assignments loads once in auto mode ===\n'
+ro_home="${work_dir}/readonly-dep-env-home"
+mkdir -p "${ro_home}/.config"
+printf 'readonly DEP_UPDATER_SMTP_HOST=localhost\n' >"${ro_home}/.config/dep-updater.env"
+rc=0
+# shellcheck disable=SC2016  # inner bash receives library paths as positional arguments
+out="$(
+  env -i PATH="${PATH}" HOME="${ro_home}" bash -c '
+    set -euo pipefail
+    source "$1"
+    source "$2"
+    agent_review_email_should_use_terminal || echo "email mode selected"
+    agent_review_email_load_smtp
+    echo "second load ok host=${DEP_UPDATER_SMTP_HOST}"
+  ' _ "${repo_root}/scripts/lib/agent-review" "${repo_root}/scripts/lib/agent-review-email" 2>&1
+)" || rc=$?
+assert_eq 'readonly dep-updater.env does not fail on the second load' "${rc}" '0'
+assert_contains 'readonly dep-updater.env keeps its SMTP host after the second load' "${out}" 'second load ok host=localhost'
+assert_contains 'readonly dep-updater.env counts as configured SMTP in auto mode' "${out}" 'email mode selected'
+
+printf '\n=== dep-updater.env with a failing command substitution fails closed in auto mode ===\n'
+fail_home="${work_dir}/failing-dep-env-home"
+mkdir -p "${fail_home}/.config"
+# shellcheck disable=SC2016  # the file must contain the literal $(false), not its expansion
+printf 'DEP_UPDATER_SMTP_HOST="$(false)"\n:\n' >"${fail_home}/.config/dep-updater.env"
+rc=0
+# shellcheck disable=SC2016  # inner bash receives library paths as positional arguments
+out="$(
+  env -i PATH="${PATH}" HOME="${fail_home}" bash -c '
+    set -euo pipefail
+    source "$1"
+    source "$2"
+    agent_review_email_send_plain "test subject" "test body"
+  ' _ "${repo_root}/scripts/lib/agent-review" "${repo_root}/scripts/lib/agent-review-email" 2>&1
+)" || rc=$?
+assert_eq 'failing command in dep-updater.env exits 1 in auto mode' "${rc}" '1'
+assert_contains 'failing command in dep-updater.env reports config load failure' "${out}" 'Could not load SMTP configuration from'
+
+printf '\n=== give-up records emailed=0 for terminal delivery and emailed=1 for email delivery ===\n'
+give_up_run() {
+  local mode="$1" transport="$2"
+  # shellcheck disable=SC2016  # inner bash sources the script and stubs the helpers cmd_give_up calls
+  env -i PATH="${PATH}" HOME="${work_dir}/home" bash -c '
+    set -euo pipefail
+    source "$1"
+    agent_review_resolve_repo() { printf "the-hcma/example"; }
+    agent_review_resolve_pr() { printf "42"; }
+    agent_review_abort_if_pending_threads() { return 0; }
+    agent_review_require_cmd() { :; }
+    agent_review_loop_stopped_head() { printf "deadbeef"; }
+    agent_review_post_give_up_comment() { printf "give_up_emailed=%s\n" "$5"; }
+    transport="$3"
+    agent_review_email_loop_stopped() { agent_review_email_last_transport="${transport}"; return 0; }
+    cmd_give_up the-hcma/example 42 "stopped for test" "$2" || true
+  ' _ "${wait_script}" "${mode}" "${transport}" 2>&1
+}
+assert_contains 'give-up on timeout over terminal delivery posts emailed=0' "$(give_up_run '' terminal)" 'give_up_emailed=0'
+assert_contains 'give-up on quota exhaustion over terminal delivery posts emailed=0' "$(give_up_run quota terminal)" 'give_up_emailed=0'
+assert_contains 'give-up on timeout over email delivery posts emailed=1' "$(give_up_run '' email)" 'give_up_emailed=1'
+assert_contains 'give-up on quota exhaustion over email delivery posts emailed=1' "$(give_up_run quota email)" 'give_up_emailed=1'
+
+printf '\n=== the config probe uses the loader options: allexport and pipefail ===\n'
+probe_run() {
+  local home_dir="$1"
+  # shellcheck disable=SC2016  # inner bash receives library paths as positional arguments
+  env -i PATH="${PATH}" HOME="${home_dir}" bash -c '
+    set -euo pipefail
+    source "$1"
+    source "$2"
+    agent_review_email_send_plain "test subject" "test body"
+  ' _ "${repo_root}/scripts/lib/agent-review" "${repo_root}/scripts/lib/agent-review-email" 2>&1
+}
+export_home="${work_dir}/export-dep-env-home"
+mkdir -p "${export_home}/.config"
+# shellcheck disable=SC2016  # the file must contain the literal command substitution
+printf 'DEP_UPDATER_SMTP_HOST=localhost\n[[ "$(printenv DEP_UPDATER_SMTP_HOST)" == localhost ]]\n' >"${export_home}/.config/dep-updater.env"
+rc=0
+out="$(probe_run "${export_home}")" || rc=$?
+assert_contains 'a config that relies on exported variables reaches the email requirements check' "${out}" 'AGENT_REVIEW_REPORT_TO is required'
+assert_not_contains 'a config that relies on exported variables passes the probe' "${out}" 'Could not load SMTP configuration'
+pipe_home="${work_dir}/pipefail-dep-env-home"
+mkdir -p "${pipe_home}/.config"
+# shellcheck disable=SC2016  # the file must contain the literal command substitution
+printf 'DEP_UPDATER_SMTP_HOST="$(false | :)"\n:\n' >"${pipe_home}/.config/dep-updater.env"
+rc=0
+out="$(probe_run "${pipe_home}")" || rc=$?
+assert_eq 'a failed pipeline in dep-updater.env exits 1 in auto mode' "${rc}" '1'
+assert_contains 'a failed pipeline in dep-updater.env reports config load failure' "${out}" 'Could not load SMTP configuration from'
+
+unset_home="${work_dir}/nounset-dep-env-home"
+mkdir -p "${unset_home}/.config"
+# shellcheck disable=SC2016  # the file must contain the literal parameter expansion
+printf 'DEP_UPDATER_SMTP_HOST="${AGENT_REVIEW_TEST_UNSET_VARIABLE}"\n:\n' >"${unset_home}/.config/dep-updater.env"
+rc=0
+out="$(probe_run "${unset_home}")" || rc=$?
+assert_eq 'an unset variable in dep-updater.env exits 1 in auto mode' "${rc}" '1'
+assert_contains 'an unset variable in dep-updater.env reports config load failure, not a bare unbound variable error' "${out}" 'Could not load SMTP configuration from'
+
+printf '\n=== a failed terminal write (stderr closed, portable to macOS) is reported as a failed delivery ===\n'
+rc=0
+# shellcheck disable=SC2016  # inner bash receives library paths as positional arguments
+out="$(
+  env -i PATH="${PATH}" HOME="${work_dir}/home" bash -c '
+    set -uo pipefail
+    source "$1"
+    source "$2"
+    if agent_review_email_send_plain "test subject" "test body" 2>&-; then
+      echo "delivery reported ok"
+    else
+      echo "delivery reported failed"
+    fi
+  ' _ "${repo_root}/scripts/lib/agent-review" "${repo_root}/scripts/lib/agent-review-email" 2>&1
+)" || rc=$?
+assert_contains 'a terminal write that fails makes the send fail' "${out}" 'delivery reported failed'
+
+printf '\n=== a failed terminal write fails the complete and idle-complete helpers ===\n'
+rc=0
+out="$(run_isolated "${stub_meta}"$'\nif agent_review_email_complete the-hcma/example 42 2>&-; then echo "complete reported ok"; else echo "complete reported failed"; fi')" || rc=$?
+assert_contains 'agent_review_email_complete fails when the terminal write fails' "${out}" 'complete reported failed'
+rc=0
+out="$(run_isolated "${stub_meta}"$'\nif agent_review_email_idle_complete the-hcma/example 42 0 early 2>&-; then echo "idle reported ok"; else echo "idle reported failed"; fi')" || rc=$?
+assert_contains 'agent_review_email_idle_complete fails when the terminal write fails' "${out}" 'idle reported failed'
+
+printf '\n=== cmd_complete stops when the notification fails ===\n'
+cmd_complete_run() {
+  local notify_result="$1"
+  # shellcheck disable=SC2016  # inner bash sources the script and stubs the helpers cmd_complete calls
+  env -i PATH="${PATH}" HOME="${work_dir}/home" bash -c '
+    set -uo pipefail
+    source "$1"
+    notify_rc="$2"
+    agent_review_require_cmd() { :; }
+    agent_review_resolve_repo() { printf "the-hcma/example"; }
+    agent_review_resolve_pr() { printf "42"; }
+    agent_review_pr_is_merged() { return 1; }
+    cmd_status() { printf "{\"pr_merged\":false,\"complete_ready\":true,\"on_hold\":false,\"hold_unknown\":false}"; }
+    pr_cc_ensure_pr_title() { return 0; }
+    agent_review_email_complete() { return "${notify_rc}"; }
+    cmd_complete the-hcma/example 42
+    echo "cmd_complete returned $?"
+  ' _ "${wait_script}" "${notify_result}" 2>&1
+}
+rc=0
+out="$(cmd_complete_run 1)" || rc=$?
+assert_eq 'cmd_complete exits non-zero when the notification fails' "${rc}" '1'
+assert_contains 'cmd_complete says it did not complete silently' "${out}" 'not completing silently'
+assert_not_contains 'cmd_complete does not report completion when the notification fails' "${out}" 'Agent review complete on PR'
+rc=0
+out="$(cmd_complete_run 0)" || rc=$?
+assert_eq 'cmd_complete still succeeds when the notification works' "${rc}" '0'
+assert_contains 'cmd_complete reports completion when the notification works' "${out}" 'Agent review complete on PR #42'
+
+printf '\n=== static: cmd_complete_idle and cmd_loop check the notification result ===\n'
+idle_body="$(awk '/^cmd_complete_idle\(\) \{/,/^}/' "${wait_script}")"
+# shellcheck disable=SC2016  # literal pattern match against source code
+assert_contains 'cmd_complete_idle dies when the idle-complete notification fails' "${idle_body}" 'if ! agent_review_email_idle_complete'
+loop_complete_line="$(rg -n 'cmd_complete "\$\{repo\}" "\$\{pr\}" \|\| return \$\?' "${wait_script}" | wc -l | tr -d ' ')"
+assert_eq 'cmd_loop returns the failure of cmd_complete instead of discarding it' "${loop_complete_line}" '1'
+
+test_summary
