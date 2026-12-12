@@ -70,8 +70,10 @@ agent_review_email_load_smtp() {
     # pipeline or an unset variable fails closed instead of loading a partial configuration, and a file that
     # relies on exported variables is not rejected.
     # Trade-off: the file runs twice (probe, then this shell), so it must be idempotent, as a plain
-    # export-style config is; the probe's output is discarded.
-    if ! bash -c 'set -eauo pipefail; source "$1"' _ "${dep_env}" >/dev/null 2>&1; then
+    # export-style config is. The runner records the probe's output for diagnosis and, with --probe, keeps the
+    # expected failure out of its failure reports.
+    if ! runner_exec "agent-review dep-updater.env probe" --probe -- \
+      bash -c 'set -eauo pipefail; source "$1"' _ "${dep_env}"; then
       agent_review_die "Could not load SMTP configuration from ${dep_env}"
     fi
     set -a
@@ -96,7 +98,7 @@ agent_review_email_send_plain() {
 
   if agent_review_email_should_use_terminal; then
     agent_review_email_last_transport='terminal'
-    printf '=== %s ===\n%s\n' "${subject}" "${body}" >&2
+    printf '=== %s ===\n%s\n' "${subject}" "${body}" >&2 || return 1
     return 0
   fi
   agent_review_email_last_transport='email'
