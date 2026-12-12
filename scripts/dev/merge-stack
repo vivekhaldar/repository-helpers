@@ -327,9 +327,10 @@ agent_review_env_loaded=0
 # merge_stack_enabled_reviewer_outstanding <snapshot> <head> <slug> <pr> — returns 0 (outstanding) when any
 # enabled agent reviewer still has a pending review request or running check on HEAD, or when no enabled
 # reviewer has finished yet. Mirrors wait-for-agent-review's multi-reviewer gate so a single reviewer's pass
-# cannot mask another enabled reviewer that is still pending on HEAD. It fails closed: a check state that
-# cannot be read counts as outstanding, and a review that is requested but has no check yet (Bugbot, before it
-# publishes one) counts as outstanding too.
+# cannot mask another enabled reviewer that is still pending on HEAD. It fails closed: a review that is requested
+# but has no check yet (Bugbot, before it publishes one) counts as outstanding, and a check state that cannot be
+# read returns 2 (not 1) with the reason on stdout, so the caller refuses and the round-cap exception cannot
+# override an unreadable state. Returns 0 when something is outstanding, 1 when nothing is, 2 when unreadable.
 merge_stack_enabled_reviewer_outstanding() {
   local -r snapshot="$1"
   local -r head="$2"
@@ -342,7 +343,7 @@ merge_stack_enabled_reviewer_outstanding() {
   if agent_review_reviewers_is_enabled coderabbit "$slug"; then
     if ! named_state="$(agent_review_named_pr_check_state "$slug" "$target" 'CodeRabbit' 2>/dev/null)"; then
       printf 'CodeRabbit check state on head %s could not be read' "${head:0:7}"
-      return 0
+      return 2
     fi
     if [[ "$named_state" == 'pending' ]]; then
       printf 'CodeRabbit check is still running on head %s' "${head:0:7}"
@@ -368,7 +369,7 @@ merge_stack_enabled_reviewer_outstanding() {
     fi
     if [[ "${agent_review_profile_uses_head_check:-false}" == 'true' ]]; then
       if ! run_json="$(agent_review_head_check_run_json_for_head_strict "$slug" "$head" 2>/dev/null)"; then
-        rc=0
+        rc=2
         printf '%s check state on head %s could not be read' "$label" "${head:0:7}"
         break
       fi
@@ -386,7 +387,7 @@ merge_stack_enabled_reviewer_outstanding() {
       fi
       if [[ -n "${agent_review_profile_head_check_name:-}" ]]; then
         if ! named_state="$(agent_review_named_pr_check_state "$slug" "$target" "${agent_review_profile_head_check_name}" 2>/dev/null)"; then
-          rc=0
+          rc=2
           printf '%s check state on head %s could not be read' "$label" "${head:0:7}"
           break
         fi
@@ -414,6 +415,7 @@ merge_stack_enabled_reviewer_outstanding() {
 require_agent_review_on_head() {
   local -r target="$1"
   local slug owner name snapshot head max_rounds rounds wait_script loop_cmd reason='' open_threads
+  local outstanding_rc=0 state_unreadable=0
   local saved_gh_host="${GH_HOST:-}" saved_gh_host_was_set=0
   local saved_rev_cache="${AGENT_REVIEW_REVIEWERS_CACHE_DIR:-}" saved_rev_cache_was_set=0
   local saved_max_cache="${AGENT_REVIEW_MAX_ROUNDS_CACHE_DIR:-}" saved_max_cache_was_set=0
@@ -489,17 +491,23 @@ require_agent_review_on_head() {
   # still has an outstanding request or running check on HEAD. If another reviewer is still pending, fall
   # through to the max-rounds exception below before refusing so a completed review cannot disable the cap.
   if agent_review_agent_signed_off_on_head "$snapshot" "$head" "$slug" "$target"; then
-    if ! reason="$(merge_stack_enabled_reviewer_outstanding "$snapshot" "$head" "$slug" "$target")"; then
+    outstanding_rc=0
+    reason="$(merge_stack_enabled_reviewer_outstanding "$snapshot" "$head" "$slug" "$target")" || outstanding_rc=$?
+    if (( outstanding_rc == 1 )); then
       reviewed_pr_heads["$target"]="$head"
       _restore_agent_review_host_env
       return 0
+    fi
+    if (( outstanding_rc == 2 )); then
+      state_unreadable=1
     fi
   fi
 
   # If the PR has already met AGENT_REVIEW_MAX_ROUNDS with zero open threads, allow merge without waiting for
   # another review round on HEAD.
+  # An unreadable reviewer state is never overridden by the cap: it is a refusal, not a pending review.
   max_rounds="$(agent_review_max_rounds_effective "$slug" 2>/dev/null || printf '0')"
-  if [[ "$max_rounds" =~ ^[1-9][0-9]*$ ]]; then
+  if (( state_unreadable == 0 )) && [[ "$max_rounds" =~ ^[1-9][0-9]*$ ]]; then
     open_threads="$(ar_runner_jq_file "merge-stack jq snapshot open threads" "${snapshot}" -r '[.data.repository.pullRequest.reviewThreads.nodes[]? | select(.isResolved | not)] | length' 2>/dev/null)" || open_threads=''
     if [[ "$open_threads" == '0' ]]; then
       rounds="$(agent_review_feedback_rounds_from_snapshot "$snapshot" 2>/dev/null)" || rounds=''
@@ -513,9 +521,9 @@ require_agent_review_on_head() {
 
   # Check whether an enabled reviewer is explicitly pending to give a sharper diagnostic.
   if [[ -z "$reason" ]]; then
-    if reason="$(merge_stack_enabled_reviewer_outstanding "$snapshot" "$head" "$slug" "$target")"; then
-      :
-    else
+    outstanding_rc=0
+    reason="$(merge_stack_enabled_reviewer_outstanding "$snapshot" "$head" "$slug" "$target")" || outstanding_rc=$?
+    if (( outstanding_rc == 1 )); then
       reason="no enabled agent reviewer has finished reviewing head ${head:0:7} yet"
     fi
   fi
