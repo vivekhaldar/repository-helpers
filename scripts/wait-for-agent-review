@@ -3630,8 +3630,15 @@ cmd_loop() {
     # open issues, #968), stop before the cooldown watchdog posts a full-review ask, the paused-review resumer
     # or a CodeRabbit cooldown wait, so none of them can stall or spend a review on the handoff. Still defer
     # if another reviewer is actively running or requested on HEAD.
-    stop_exit=0
-    cmd_loop_try_human_review_stop "${repo}" "${pr}" "${head}" "${snapshot}" || stop_exit=$?
+    # A just-released PR (#865) still gets its CodeRabbit incremental review first: a closer-look verdict is not a
+    # sign-off, so the stop waits out the release grace like the wait further down does.
+    stop_exit=1
+    if ! { (( coderabbit_active == 1 )) \
+      && ! agent_review_agent_signed_off_on_head "${snapshot}" "${head}" "${repo}" "${pr}" \
+      && agent_review_pr_released_within "${repo}" "${pr}" "$(agent_review_release_grace_s)"; }; then
+      stop_exit=0
+      cmd_loop_try_human_review_stop "${repo}" "${pr}" "${head}" "${snapshot}" || stop_exit=$?
+    fi
     if (( stop_exit != 1 )); then
       return "${stop_exit}"
     fi
