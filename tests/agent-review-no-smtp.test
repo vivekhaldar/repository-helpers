@@ -247,4 +247,24 @@ out="$(
 assert_eq 'malformed dep-updater.env exits 1 in auto mode' "${rc}" '1'
 assert_contains 'malformed dep-updater.env reports config load failure' "${out}" 'Could not load SMTP configuration from'
 
+printf '\n=== dep-updater.env with readonly assignments loads once in auto mode ===\n'
+ro_home="${work_dir}/readonly-dep-env-home"
+mkdir -p "${ro_home}/.config"
+printf 'readonly DEP_UPDATER_SMTP_HOST=localhost\n' >"${ro_home}/.config/dep-updater.env"
+rc=0
+# shellcheck disable=SC2016  # inner bash receives library paths as positional arguments
+out="$(
+  env -i PATH="${PATH}" HOME="${ro_home}" bash -c '
+    set -euo pipefail
+    source "$1"
+    source "$2"
+    agent_review_email_should_use_terminal || echo "email mode selected"
+    agent_review_email_load_smtp
+    echo "second load ok host=${DEP_UPDATER_SMTP_HOST}"
+  ' _ "${repo_root}/scripts/lib/agent-review" "${repo_root}/scripts/lib/agent-review-email" 2>&1
+)" || rc=$?
+assert_eq 'readonly dep-updater.env does not fail on the second load' "${rc}" '0'
+assert_contains 'readonly dep-updater.env keeps its SMTP host after the second load' "${out}" 'second load ok host=localhost'
+assert_contains 'readonly dep-updater.env counts as configured SMTP in auto mode' "${out}" 'email mode selected'
+
 test_summary

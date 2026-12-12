@@ -55,6 +55,11 @@ agent_review_email_require_config() {
 agent_review_email_load_smtp() {
   local dep_env="${HOME}/.config/dep-updater.env"
   local allexport_was_on=0
+  # Source the file once per process: auto mode loads it for the terminal check and again for sending, and a
+  # config with `readonly DEP_UPDATER_SMTP_HOST=...` fails on the second load.
+  if [[ "${agent_review_email_smtp_loaded_from:-}" == "${dep_env}" ]]; then
+    return 0
+  fi
   if [[ -f "${dep_env}" ]]; then
     if [[ $- == *a* ]]; then
       allexport_was_on=1
@@ -70,6 +75,7 @@ agent_review_email_load_smtp() {
     if [[ $allexport_was_on -eq 0 ]]; then
       set +a
     fi
+    agent_review_email_smtp_loaded_from="${dep_env}"
   fi
 }
 
