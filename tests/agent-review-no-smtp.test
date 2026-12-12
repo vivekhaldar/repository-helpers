@@ -299,4 +299,27 @@ out="$(
 assert_eq 'failing command in dep-updater.env exits 1 in auto mode' "${rc}" '1'
 assert_contains 'failing command in dep-updater.env reports config load failure' "${out}" 'Could not load SMTP configuration from'
 
+printf '\n=== give-up records emailed=0 for terminal delivery and emailed=1 for email delivery ===\n'
+give_up_run() {
+  local mode="$1" transport="$2"
+  # shellcheck disable=SC2016  # inner bash sources the script and stubs the helpers cmd_give_up calls
+  env -i PATH="${PATH}" HOME="${work_dir}/home" bash -c '
+    set -euo pipefail
+    source "$1"
+    agent_review_resolve_repo() { printf "the-hcma/example"; }
+    agent_review_resolve_pr() { printf "42"; }
+    agent_review_abort_if_pending_threads() { return 0; }
+    agent_review_require_cmd() { :; }
+    agent_review_loop_stopped_head() { printf "deadbeef"; }
+    agent_review_post_give_up_comment() { printf "give_up_emailed=%s\n" "$5"; }
+    transport="$3"
+    agent_review_email_loop_stopped() { agent_review_email_last_transport="${transport}"; return 0; }
+    cmd_give_up the-hcma/example 42 "stopped for test" "$2" || true
+  ' _ "${wait_script}" "${mode}" "${transport}" 2>&1
+}
+assert_contains 'give-up on timeout over terminal delivery posts emailed=0' "$(give_up_run '' terminal)" 'give_up_emailed=0'
+assert_contains 'give-up on quota exhaustion over terminal delivery posts emailed=0' "$(give_up_run quota terminal)" 'give_up_emailed=0'
+assert_contains 'give-up on timeout over email delivery posts emailed=1' "$(give_up_run '' email)" 'give_up_emailed=1'
+assert_contains 'give-up on quota exhaustion over email delivery posts emailed=1' "$(give_up_run quota email)" 'give_up_emailed=1'
+
 test_summary
