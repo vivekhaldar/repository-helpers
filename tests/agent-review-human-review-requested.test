@@ -540,6 +540,12 @@ out="$(STATUS="${status_json}" SNAP_FILE="${snap_closer}" bash -c '
   printf "rc=%s\n" "${rc}"
   printf "reason=%s\n" "${agent_review_loop_stop_reason_code:-}"' _ "${wait_script}" 2>&1)"
 
+assert_contains 'real cmd_loop exits 16 even with CodeRabbit rate-limited, on wait list, and rate_limited ask reply' "$out" 'rc=16'
+assert_contains 'real cmd_loop emits NOTE: AGENT_REVIEW_HUMAN_REVIEW_REQUESTED' "$out" 'NOTE: AGENT_REVIEW_HUMAN_REVIEW_REQUESTED pr=#42 repo=o/r head=abc1234 reviewer=copilot reason=needs-closer-look'
+assert_contains 'real cmd_loop records HUMAN_REVIEW_REQUESTED stop reason' "$out" 'reason=HUMAN_REVIEW_REQUESTED'
+assert_not_contains 'real cmd_loop stops before CodeRabbit cooldown sleep' "$out" 'WRONG_COOLDOWN_SLEEP'
+assert_not_contains 'real cmd_loop makes no unexpected gh call' "$out" 'UNEXPECTED_GH_CALL'
+
 # Real cooldown watchdog: an elapsed cooldown and no ask on the head must not post a full-review ask over a handoff.
 out="$(STATUS="${status_json}" SNAP_FILE="${snap_closer}" bash -c '
   set -uo pipefail
@@ -598,12 +604,6 @@ out="$(STATUS="${status_json}" SNAP_FILE="${snap_closer}" bash -c '
 assert_contains 'an elapsed cooldown with no ask still ends in exit 16 with the real watchdog' "$out" 'rc=16'
 assert_not_contains 'the watchdog posts no full-review ask over a human-review handoff' "$out" 'WRONG_FULL_REVIEW_ASK'
 assert_not_contains 'the cooldown watchdog is not even consulted before the handoff stop' "$out" 'WATCHDOG_REACHED'
-
-assert_contains 'real cmd_loop exits 16 even with CodeRabbit rate-limited, on wait list, and rate_limited ask reply' "$out" 'rc=16'
-assert_contains 'real cmd_loop emits NOTE: AGENT_REVIEW_HUMAN_REVIEW_REQUESTED' "$out" 'NOTE: AGENT_REVIEW_HUMAN_REVIEW_REQUESTED pr=#42 repo=o/r head=abc1234 reviewer=copilot reason=needs-closer-look'
-assert_contains 'real cmd_loop records HUMAN_REVIEW_REQUESTED stop reason' "$out" 'reason=HUMAN_REVIEW_REQUESTED'
-assert_not_contains 'real cmd_loop stops before CodeRabbit cooldown sleep' "$out" 'WRONG_COOLDOWN_SLEEP'
-assert_not_contains 'real cmd_loop makes no unexpected gh call' "$out" 'UNEXPECTED_GH_CALL'
 
 printf '\n=== review follow-ups: handoff vs freshness, live CodeRabbit check and silent signoff ===\n'
 stale_status="$(jq '.fresh_review_on_head = false' <<<"${status_json}")"
