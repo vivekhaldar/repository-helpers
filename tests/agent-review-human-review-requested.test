@@ -539,6 +539,66 @@ out="$(STATUS="${status_json}" SNAP_FILE="${snap_closer}" bash -c '
   cmd_loop o/r 42 || rc=$?
   printf "rc=%s\n" "${rc}"
   printf "reason=%s\n" "${agent_review_loop_stop_reason_code:-}"' _ "${wait_script}" 2>&1)"
+
+# Real cooldown watchdog: an elapsed cooldown and no ask on the head must not post a full-review ask over a handoff.
+out="$(STATUS="${status_json}" SNAP_FILE="${snap_closer}" bash -c '
+  set -uo pipefail
+  source "$1"
+  export AGENT_REVIEW_NO_AGENT_GRACE_S=0
+  export AGENT_REVIEW_LOOP_LOG=0
+  agent_review_use_agent copilot
+  agent_review_loop_wait_add coderabbit abc1234567890
+  agent_review_pr_is_merged() { return 1; }
+  agent_review_pr_is_closed() { return 1; }
+  agent_review_hold_flag() { printf "false"; }
+  cmd_loop_stop_if_held() { return 1; }
+  cmd_loop_abort_if_ci_failed() { return 0; }
+  cmd_loop_ci_pending_reset() { :; }
+  agent_review_abort_if_pending_threads() { return 0; }
+  agent_review_graphql_pr_snapshot() { cat "$SNAP_FILE"; }
+  agent_review_assert_snapshot_complete() { return 0; }
+  agent_review_reviewers_is_enabled() {
+    case "$1" in
+      coderabbit|copilot) return 0 ;;
+      *) return 1 ;;
+    esac
+  }
+  agent_review_reviewers_is_disabled() { return 1; }
+  agent_review_agent_quota_exhausted_for_agent() { return 1; }
+  agent_review_copilot_quota_probe_recent_reviews() { return 1; }
+  agent_review_bugbot_quota_probe_recent_signals() { return 1; }
+  agent_review_coderabbit_quota_probe_recent_comments() { return 1; }
+  agent_review_coderabbit_head_state() { printf "none"; }
+  agent_review_pr_issue_comments_json() { printf "[]"; }
+  agent_review_pr_issue_comments_json_strict() { printf "[]"; }
+  agent_review_coderabbit_full_review_status_from_comments() {
+    printf "none\t0\t0\t0\n"
+  }
+  agent_review_named_pr_check_is_pending() { return 1; }
+  agent_review_agent_signed_off_on_head() { return 1; }
+  cmd_loop_heartbeat() { :; }
+  cmd_loop_complete_at_max_rounds() { return 1; }
+  agent_review_pr_released_within() { return 1; }
+  cmd_loop_resume_paused_coderabbit() { return 1; }
+  agent_review_agent_quota_cache_retry_after_for_agent() { echo "WATCHDOG_REACHED" >&2; printf "2000-01-01T00:00:00Z"; }
+  agent_review_agent_quota_rate_limited_for_agent() { return 1; }
+  cmd_loop_watchdog_due_epoch() { printf "0"; }
+  agent_review_coderabbit_head_status() { printf "none\t0\n"; }
+  agent_review_coderabbit_full_review_already_sent() { return 1; }
+  cmd_loop_agent_response_seen() { return 1; }
+  agent_review_profile_request_last_resort_full_review() { echo "WRONG_FULL_REVIEW_ASK"; return 0; }
+  cmd_loop_observe_quota_on_pr() { :; }
+  agent_review_sync_active_probe_agent() { return 0; }
+  cmd_loop_sleep_abort_if_pending() { echo "WRONG_COOLDOWN_SLEEP"; return 0; }
+  cmd_status() { printf "%s" "$STATUS"; }
+  rc=0
+  cmd_loop o/r 42 || rc=$?
+  printf "rc=%s\n" "${rc}"
+  printf "reason=%s\n" "${agent_review_loop_stop_reason_code:-}"' _ "${wait_script}" 2>&1)"
+assert_contains 'an elapsed cooldown with no ask still ends in exit 16 with the real watchdog' "$out" 'rc=16'
+assert_not_contains 'the watchdog posts no full-review ask over a human-review handoff' "$out" 'WRONG_FULL_REVIEW_ASK'
+assert_not_contains 'the cooldown watchdog is not even consulted before the handoff stop' "$out" 'WATCHDOG_REACHED'
+
 assert_contains 'real cmd_loop exits 16 even with CodeRabbit rate-limited, on wait list, and rate_limited ask reply' "$out" 'rc=16'
 assert_contains 'real cmd_loop emits NOTE: AGENT_REVIEW_HUMAN_REVIEW_REQUESTED' "$out" 'NOTE: AGENT_REVIEW_HUMAN_REVIEW_REQUESTED pr=#42 repo=o/r head=abc1234 reviewer=copilot reason=needs-closer-look'
 assert_contains 'real cmd_loop records HUMAN_REVIEW_REQUESTED stop reason' "$out" 'reason=HUMAN_REVIEW_REQUESTED'
