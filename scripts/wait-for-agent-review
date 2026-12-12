@@ -1180,7 +1180,10 @@ cmd_complete() {
   fi
   # Do not gh-approve: the authenticated operator often authors the PR, and GitHub
   # rejects self-approvals. Merge remains an explicit operator step (merge-it).
-  agent_review_email_complete "${repo}" "${pr}"
+  # A failed delivery (for example a closed stderr in terminal mode) must not end as a completed review.
+  if ! agent_review_email_complete "${repo}" "${pr}"; then
+    agent_review_die "could not notify the operator that PR #${pr} is complete; not completing silently"
+  fi
   # Keep the status line wording when a custom email stub is in use or SMTP is configured; only switch
   # when agent_review_email_send_plain actually routed to terminal output.
   if [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
@@ -2911,7 +2914,9 @@ cmd_complete_idle() {
     return 2
   fi
   # No gh self-approve — email only; merge stays an explicit operator step.
-  agent_review_email_idle_complete "${repo}" "${pr}" "${idle_s}" "${mode}"
+  if ! agent_review_email_idle_complete "${repo}" "${pr}" "${idle_s}" "${mode}"; then
+    agent_review_die "could not notify the operator that the review cycle on PR #${pr} is complete; not completing silently"
+  fi
   if [[ "${mode}" == 'early' ]]; then
     if [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
       printf 'PR #%s review cycle complete (nothing outstanding; printed summary to terminal, no self-approve)\n' \
@@ -3597,7 +3602,7 @@ cmd_loop() {
     run_command "cmd_loop remove check stdout tempfile" rm --force "${check_stdout_file}"
     case "${check_exit}" in
       0)
-        cmd_complete "${repo}" "${pr}"
+        cmd_complete "${repo}" "${pr}" || return $?
         return 0
         ;;
       3)

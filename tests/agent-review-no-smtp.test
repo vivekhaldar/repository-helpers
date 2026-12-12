@@ -377,4 +377,48 @@ out="$(
 )" || rc=$?
 assert_contains 'a terminal write that fails makes the send fail' "${out}" 'delivery reported failed'
 
+printf '\n=== a failed terminal write fails the complete and idle-complete helpers ===\n'
+rc=0
+out="$(run_isolated "${stub_meta}"$'\nif agent_review_email_complete the-hcma/example 42 2>&-; then echo "complete reported ok"; else echo "complete reported failed"; fi')" || rc=$?
+assert_contains 'agent_review_email_complete fails when the terminal write fails' "${out}" 'complete reported failed'
+rc=0
+out="$(run_isolated "${stub_meta}"$'\nif agent_review_email_idle_complete the-hcma/example 42 0 early 2>&-; then echo "idle reported ok"; else echo "idle reported failed"; fi')" || rc=$?
+assert_contains 'agent_review_email_idle_complete fails when the terminal write fails' "${out}" 'idle reported failed'
+
+printf '\n=== cmd_complete stops when the notification fails ===\n'
+cmd_complete_run() {
+  local notify_result="$1"
+  # shellcheck disable=SC2016  # inner bash sources the script and stubs the helpers cmd_complete calls
+  env -i PATH="${PATH}" HOME="${work_dir}/home" bash -c '
+    set -uo pipefail
+    source "$1"
+    notify_rc="$2"
+    agent_review_require_cmd() { :; }
+    agent_review_resolve_repo() { printf "the-hcma/example"; }
+    agent_review_resolve_pr() { printf "42"; }
+    agent_review_pr_is_merged() { return 1; }
+    cmd_status() { printf "{\"pr_merged\":false,\"complete_ready\":true,\"on_hold\":false,\"hold_unknown\":false}"; }
+    pr_cc_ensure_pr_title() { return 0; }
+    agent_review_email_complete() { return "${notify_rc}"; }
+    cmd_complete the-hcma/example 42
+    echo "cmd_complete returned $?"
+  ' _ "${wait_script}" "${notify_result}" 2>&1
+}
+rc=0
+out="$(cmd_complete_run 1)" || rc=$?
+assert_eq 'cmd_complete exits non-zero when the notification fails' "${rc}" '1'
+assert_contains 'cmd_complete says it did not complete silently' "${out}" 'not completing silently'
+assert_not_contains 'cmd_complete does not report completion when the notification fails' "${out}" 'Agent review complete on PR'
+rc=0
+out="$(cmd_complete_run 0)" || rc=$?
+assert_eq 'cmd_complete still succeeds when the notification works' "${rc}" '0'
+assert_contains 'cmd_complete reports completion when the notification works' "${out}" 'Agent review complete on PR #42'
+
+printf '\n=== static: cmd_complete_idle and cmd_loop check the notification result ===\n'
+idle_body="$(awk '/^cmd_complete_idle\(\) \{/,/^}/' "${wait_script}")"
+# shellcheck disable=SC2016  # literal pattern match against source code
+assert_contains 'cmd_complete_idle dies when the idle-complete notification fails' "${idle_body}" 'if ! agent_review_email_idle_complete'
+loop_complete_line="$(rg -n 'cmd_complete "\$\{repo\}" "\$\{pr\}" \|\| return \$\?' "${wait_script}" | wc -l | tr -d ' ')"
+assert_eq 'cmd_loop returns the failure of cmd_complete instead of discarding it' "${loop_complete_line}" '1'
+
 test_summary

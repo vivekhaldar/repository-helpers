@@ -362,7 +362,7 @@ Action: PR approved via gh as ${gh_user}.
 Merge: mergeStateStatus=${merge_state}"
 
   agent_review_email_send_plain \
-    "PR approved after ${agent_id} review: ${agent_review_email_pr_title} (#${pr})" "${body}"
+    "PR approved after ${agent_id} review: ${agent_review_email_pr_title} (#${pr})" "${body}" || return 1
   if [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
     printf 'Printed complete summary for PR #%s to terminal (no email sent)\n' "${pr}" >&2
   else
@@ -420,7 +420,7 @@ Action: PR approved via gh as ${gh_user} when merge checks pass.
 Merge: mergeStateStatus=${merge_state}"
   fi
 
-  agent_review_email_send_plain "${subject}" "${body}"
+  agent_review_email_send_plain "${subject}" "${body}" || return 1
   if [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
     printf 'Printed idle-complete summary for PR #%s to terminal (no email sent)\n' "${pr}" >&2
   else
