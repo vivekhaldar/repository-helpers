@@ -3,8 +3,9 @@
 # - auto mode (default) prints terminal summaries and exits 0 when SMTP / agent-review.env is absent;
 # - partial or explicit SMTP configuration (or AGENT_REVIEW_NOTIFY=email) still fails closed;
 # - AGENT_REVIEW_NOTIFY=stdout and --no-email force terminal output even when SMTP variables are set;
-# - cmd_complete, cmd_complete_max_rounds, cmd_complete_idle, silent sign-off, and loop-stopped paths
-#   all complete cleanly without SMTP.
+# - the email helpers behind complete, max-rounds, idle, silent sign-off and loop-stopped notifications
+#   complete cleanly without SMTP, and the give-up and loop-stopped paths record emailed=0 for terminal delivery
+#   (the cmd_* status lines that choose the wording are not run end to end here).
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -67,6 +67,8 @@ agent_review_email_load_smtp() {
     # Check the file in a child shell first: `if ! source` (and the auto-mode predicate that calls this) runs
     # without errexit, so a failing command partway through the file would be ignored here. The child keeps
     # errexit, so a syntax error or a failing line fails closed instead of loading a partial configuration.
+    # Trade-off: the file runs twice (probe, then this shell), so it must be idempotent, as a plain
+    # export-style config is; the probe's output is discarded.
     if ! bash -c 'set -e; source "$1"' _ "${dep_env}" >/dev/null 2>&1; then
       agent_review_die "Could not load SMTP configuration from ${dep_env}"
     fi
