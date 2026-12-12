@@ -945,7 +945,10 @@ agent_review_head_check_json_for_pr() {
   ci_rollup_json_for_pr "${pr}" "${repo}"
 }
 
-agent_review_head_check_run_json_for_head() {
+# agent_review_head_check_run_json_for_head_strict <repo> <head> — like agent_review_head_check_run_json_for_head,
+# but exits 1 when the check-runs read fails, so a caller that must fail closed can tell an unreadable state from
+# a check that has not started (which prints null).
+agent_review_head_check_run_json_for_head_strict() {
   local -r repo="$1"
   local -r head="$2"
   local owner name api_json exit_code
@@ -962,8 +965,7 @@ agent_review_head_check_run_json_for_head() {
   api_json="$(ar_runner_gh_api_stream "agent-review head check runs" \
     "repos/${owner}/${name}/commits/${head}/check-runs" --paginate)" || exit_code=$?
   if (( exit_code != 0 )) || [[ -z "${api_json}" ]]; then
-    printf 'null\n'
-    return 0
+    return 1
   fi
   ar_runner_jq_file "agent-review head check run json" "${api_json}" -s \
     --arg re "${agent_review_profile_check_name_regex}" \
@@ -982,6 +984,16 @@ agent_review_head_check_run_json_for_head() {
         ))
       | sort_by(.started_at // "")
       | last // null'
+}
+
+agent_review_head_check_run_json_for_head() {
+  local -r repo="$1"
+  local -r head="$2"
+
+  if ! agent_review_head_check_run_json_for_head_strict "${repo}" "${head}"; then
+    printf 'null\n'
+  fi
+  return 0
 }
 
 agent_review_head_check_entry_for_profile() {
@@ -2527,6 +2539,38 @@ agent_review_named_pr_check_is_pending() {
       ;;
     *)
       return 1
+      ;;
+  esac
+}
+
+# agent_review_named_pr_check_state <repo> <pr> <check_name> — prints pending, done or absent for a named PR
+# check, and exits 1 when the rollup could not be read, so a caller that must fail closed does not take an
+# unreadable rollup for a check that is not there.
+agent_review_named_pr_check_state() {
+  local -r repo="$1"
+  local -r pr="$2"
+  local -r check_name="$3"
+  local rollup latest conclusion
+
+  agent_review_load_ci_rollup_lib
+  if ! rollup="$(ci_rollup_json_for_pr_strict "${pr}" "${repo}")"; then
+    return 1
+  fi
+  rollup="$(ci_rollup_normalize_json "${rollup}")"
+  latest="$(ci_rollup_latest_by_name_json "${rollup}")"
+  if [[ "$(ar_runner_jq_file "agent-review named check state exists" "${latest}" --arg name "${check_name}" -r \
+    '[.[]? | select((.name // .context // "") == $name)] | length')" == '0' ]]; then
+    printf 'absent\n'
+    return 0
+  fi
+  conclusion="$(ar_runner_jq_file "agent-review named check state conclusion" "${latest}" --arg name "${check_name}" -r \
+    '[.[]? | select((.name // .context // "") == $name)] | .[0].conclusion // ""')"
+  case "${conclusion}" in
+    '' | IN_PROGRESS | QUEUED | PENDING)
+      printf 'pending\n'
+      ;;
+    *)
+      printf 'done\n'
       ;;
   esac
 }

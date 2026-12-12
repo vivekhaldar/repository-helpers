@@ -327,50 +327,74 @@ agent_review_env_loaded=0
 # merge_stack_enabled_reviewer_outstanding <snapshot> <head> <slug> <pr> — returns 0 (outstanding) when any
 # enabled agent reviewer still has a pending review request or running check on HEAD, or when no enabled
 # reviewer has finished yet. Mirrors wait-for-agent-review's multi-reviewer gate so a single reviewer's pass
-# cannot mask another enabled reviewer that is still pending on HEAD.
+# cannot mask another enabled reviewer that is still pending on HEAD. It fails closed: a check state that
+# cannot be read counts as outstanding, and a review that is requested but has no check yet (Bugbot, before it
+# publishes one) counts as outstanding too.
 merge_stack_enabled_reviewer_outstanding() {
   local -r snapshot="$1"
   local -r head="$2"
   local -r slug="$3"
   local -r target="$4"
   local saved_agent="${AGENT_REVIEW_AGENT:-copilot}"
-  local agent check_state check_status check_complete rc=1
+  local agent label named_state run_json rc=1
 
   # Check CodeRabbit running workflow if CodeRabbit is enabled.
-  if agent_review_reviewers_is_enabled coderabbit "$slug" \
-    && agent_review_named_pr_check_is_pending "$slug" "$target" 'CodeRabbit'; then
-    printf 'CodeRabbit check is still running on head %s' "${head:0:7}"
-    return 0
+  if agent_review_reviewers_is_enabled coderabbit "$slug"; then
+    if ! named_state="$(agent_review_named_pr_check_state "$slug" "$target" 'CodeRabbit' 2>/dev/null)"; then
+      printf 'CodeRabbit check state on head %s could not be read' "${head:0:7}"
+      return 0
+    fi
+    if [[ "$named_state" == 'pending' ]]; then
+      printf 'CodeRabbit check is still running on head %s' "${head:0:7}"
+      return 0
+    fi
   fi
 
   for agent in copilot bugbot; do
     if ! agent_review_reviewers_is_enabled "$agent" "$slug"; then
       continue
     fi
+    case "$agent" in
+      copilot) label='Copilot' ;;
+      bugbot) label='Bugbot' ;;
+      *) label="$agent" ;;
+    esac
     agent_review_use_agent "$agent"
     if declare -F agent_review_profile_review_outstanding >/dev/null 2>&1 \
       && agent_review_profile_review_outstanding "$snapshot" "$head" "$slug" "$target" 2>/dev/null; then
       rc=0
-      case "$agent" in
-        copilot) printf 'Copilot review is still pending on head %s' "${head:0:7}" ;;
-        bugbot) printf 'Bugbot review is still pending on head %s' "${head:0:7}" ;;
-        *) printf '%s review is still pending on head %s' "$agent" "${head:0:7}" ;;
-      esac
+      printf '%s review is still pending on head %s' "$label" "${head:0:7}"
       break
     fi
     if [[ "${agent_review_profile_uses_head_check:-false}" == 'true' ]]; then
-      check_state="$(agent_review_head_check_state_json "$slug" "$head" 2>/dev/null || true)"
-      check_status="$(ar_runner_jq_file "merge-stack jq head check status" "${check_state:-"{}"}" -r '.status // ""' 2>/dev/null || true)"
-      check_complete="$(ar_runner_jq_file "merge-stack jq head check complete" "${check_state:-"{}"}" -r '.complete // false' 2>/dev/null || printf 'false')"
-      if [[ -n "${check_status}" && "${check_complete}" != 'true' ]] \
-        || { [[ -n "${agent_review_profile_head_check_name:-}" ]] && agent_review_named_pr_check_is_pending "$slug" "$target" "${agent_review_profile_head_check_name}"; }; then
+      if ! run_json="$(agent_review_head_check_run_json_for_head_strict "$slug" "$head" 2>/dev/null)"; then
         rc=0
-        case "$agent" in
-          copilot) printf 'Copilot check is still running on head %s' "${head:0:7}" ;;
-          bugbot) printf 'Bugbot check is still running on head %s' "${head:0:7}" ;;
-          *) printf '%s check is still running on head %s' "$agent" "${head:0:7}" ;;
-        esac
+        printf '%s check state on head %s could not be read' "$label" "${head:0:7}"
         break
+      fi
+      if [[ -z "$run_json" || "$run_json" == 'null' ]]; then
+        # No check yet: a review that was requested but has not started one is still coming.
+        if agent_review_agent_requested_from_snapshot "$snapshot"; then
+          rc=0
+          printf '%s review is requested on head %s and has no check yet' "$label" "${head:0:7}"
+          break
+        fi
+      elif ! agent_review_profile_head_check_is_complete "$run_json"; then
+        rc=0
+        printf '%s check is still running on head %s' "$label" "${head:0:7}"
+        break
+      fi
+      if [[ -n "${agent_review_profile_head_check_name:-}" ]]; then
+        if ! named_state="$(agent_review_named_pr_check_state "$slug" "$target" "${agent_review_profile_head_check_name}" 2>/dev/null)"; then
+          rc=0
+          printf '%s check state on head %s could not be read' "$label" "${head:0:7}"
+          break
+        fi
+        if [[ "$named_state" == 'pending' ]]; then
+          rc=0
+          printf '%s check is still running on head %s' "$label" "${head:0:7}"
+          break
+        fi
       fi
     fi
   done

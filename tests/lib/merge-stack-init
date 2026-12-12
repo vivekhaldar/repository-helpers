@@ -121,6 +121,7 @@ case "$1 $2" in
       exit 0
     fi
     if [[ "$2" == */commits/*/check-runs* || "$2" == */commits/*/status* ]]; then
+      [[ -z "${FAKE_CHECK_RUNS_FAIL:-}" || "$2" != */commits/*/check-runs* ]] || exit 1
       if [[ -n "${FAKE_CHECK_RUNS_JSON:-}" && "$2" == */commits/*/check-runs* ]]; then
         printf '%s\n' "${FAKE_CHECK_RUNS_JSON}"
       elif [[ -n "${FAKE_STATUSES_JSON:-}" && "$2" == */commits/*/status* ]]; then

@@ -207,7 +207,9 @@ ci_rollup_conclusion_for_gating() {
       end'
 }
 
-ci_rollup_json_for_pr() {
+# ci_rollup_json_for_pr_strict <pr> [repo] — prints the status check rollup, or exits 1 when GitHub could not be
+# read, so a caller that must fail closed can tell an API failure from a PR with no checks.
+ci_rollup_json_for_pr_strict() {
   local -r pr="$1"
   local -r repo="${2:-}"
   local exit_code out
@@ -221,10 +223,19 @@ ci_rollup_json_for_pr() {
       || exit_code=$?
   fi
   if (( exit_code != 0 )) || [[ -z "$out" ]]; then
-    printf '[]\n'
-    return 0
+    return 1
   fi
   printf '%s\n' "$out"
+}
+
+ci_rollup_json_for_pr() {
+  local -r pr="$1"
+  local -r repo="${2:-}"
+
+  if ! ci_rollup_json_for_pr_strict "$pr" "$repo"; then
+    printf '[]\n'
+  fi
+  return 0
 }
 
 # Normalize StatusContext rows (state/context) and CheckRun rows to a common shape.
