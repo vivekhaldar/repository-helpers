@@ -193,23 +193,37 @@ cfg_file="${work_dir}/agent-review-email.env"
 cat >"${cfg_file}" <<'EOF'
 AGENT_REVIEW_NOTIFY=email
 EOF
-# shellcheck disable=SC2016  # inner bash loads env and inspects effective AGENT_REVIEW_NOTIFY
+# Drive the real main with --no-email: the env file says email, the flag must still win.
+# shellcheck disable=SC2016  # inner bash sources the script and stubs the command handler
 precedence_out="$(
   env -i PATH="${PATH}" HOME="${work_dir}/home" AGENT_REVIEW_ENV_FILE="${cfg_file}" bash -c '
     set -euo pipefail
     source "$1"
-    no_email=1
-    agent_review_load_env
-    if [[ "${no_email}" == "1" ]]; then
-      AGENT_REVIEW_NOTIFY=stdout
-      export AGENT_REVIEW_NOTIFY
-    fi
-    printf "notify=%s\n" "${AGENT_REVIEW_NOTIFY}"
-  ' _ "${repo_root}/scripts/lib/agent-review" 2>&1
+    agent_review_resolve_repo() { printf "the-hcma/example"; }
+    agent_review_resolve_pr() { printf "42"; }
+    agent_review_email_failure() { printf "notify=%s\n" "${AGENT_REVIEW_NOTIFY}"; }
+    main email-failure --pr 42 --repo the-hcma/example "$2"
+  ' _ "${wait_script}" --no-email 2>&1
 )"
 assert_contains '--no-email overrides AGENT_REVIEW_NOTIFY=email from env file' "${precedence_out}" 'notify=stdout'
-# shellcheck disable=SC2016  # literal pattern match against source code
-assert_contains 'wait-for-agent-review applies no_email after agent_review_load_env' "$(grep -A4 'agent_review_load_env' "${wait_script}")" 'if [[ "${no_email}" == '\''1'\'' ]]; then'
+# shellcheck disable=SC2016  # inner bash sources the script and stubs the command handler
+without_flag_out="$(
+  env -i PATH="${PATH}" HOME="${work_dir}/home" AGENT_REVIEW_ENV_FILE="${cfg_file}" bash -c '
+    set -euo pipefail
+    source "$1"
+    agent_review_resolve_repo() { printf "the-hcma/example"; }
+    agent_review_resolve_pr() { printf "42"; }
+    agent_review_email_failure() { printf "notify=%s\n" "${AGENT_REVIEW_NOTIFY}"; }
+    main email-failure --pr 42 --repo the-hcma/example
+  ' _ "${wait_script}" 2>&1
+)"
+assert_contains 'the env file keeps AGENT_REVIEW_NOTIFY=email without --no-email' "${without_flag_out}" 'notify=email'
+
+printf '\n=== email-failure completes without SMTP or report variables ===\n'
+rc=0
+out="$(run_isolated "${stub_meta}"$'\nagent_review_email_failure the-hcma/example 42 "stopped for test"')" || rc=$?
+assert_eq 'agent_review_email_failure exits 0 without SMTP' "${rc}" '0'
+assert_contains 'email-failure prints the terminal summary' "${out}" 'Printed loop-stopped summary for PR #42 to terminal (SMTP not configured)'
 
 # Verify terminal loop-stopped delivery records emailed=0 so a later SMTP run still notifies.
 # shellcheck disable=SC2016  # inner bash stubs wait-for-agent-review helpers
@@ -266,5 +280,23 @@ out="$(
 assert_eq 'readonly dep-updater.env does not fail on the second load' "${rc}" '0'
 assert_contains 'readonly dep-updater.env keeps its SMTP host after the second load' "${out}" 'second load ok host=localhost'
 assert_contains 'readonly dep-updater.env counts as configured SMTP in auto mode' "${out}" 'email mode selected'
+
+printf '\n=== dep-updater.env with a failing command substitution fails closed in auto mode ===\n'
+fail_home="${work_dir}/failing-dep-env-home"
+mkdir -p "${fail_home}/.config"
+# shellcheck disable=SC2016  # the file must contain the literal $(false), not its expansion
+printf 'DEP_UPDATER_SMTP_HOST="$(false)"\n:\n' >"${fail_home}/.config/dep-updater.env"
+rc=0
+# shellcheck disable=SC2016  # inner bash receives library paths as positional arguments
+out="$(
+  env -i PATH="${PATH}" HOME="${fail_home}" bash -c '
+    set -euo pipefail
+    source "$1"
+    source "$2"
+    agent_review_email_send_plain "test subject" "test body"
+  ' _ "${repo_root}/scripts/lib/agent-review" "${repo_root}/scripts/lib/agent-review-email" 2>&1
+)" || rc=$?
+assert_eq 'failing command in dep-updater.env exits 1 in auto mode' "${rc}" '1'
+assert_contains 'failing command in dep-updater.env reports config load failure' "${out}" 'Could not load SMTP configuration from'
 
 test_summary

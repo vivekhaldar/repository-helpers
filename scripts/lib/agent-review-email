@@ -64,6 +64,12 @@ agent_review_email_load_smtp() {
     if [[ $- == *a* ]]; then
       allexport_was_on=1
     fi
+    # Check the file in a child shell first: `if ! source` (and the auto-mode predicate that calls this) runs
+    # without errexit, so a failing command partway through the file would be ignored here. The child keeps
+    # errexit, so a syntax error or a failing line fails closed instead of loading a partial configuration.
+    if ! bash -c 'set -e; source "$1"' _ "${dep_env}" >/dev/null 2>&1; then
+      agent_review_die "Could not load SMTP configuration from ${dep_env}"
+    fi
     set -a
     # shellcheck disable=SC1090  # dep-updater env path is runtime-only
     if ! source "${dep_env}"; then
