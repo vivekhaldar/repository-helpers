@@ -1099,7 +1099,11 @@ cmd_check() {
       "${AGENT_REVIEW_AGENT:-copilot}" >&2
     return 8
   fi
-  if [[ "${fresh}" != 'true' ]]; then
+  # A reviewer that handed the head to a human (#968) is a finding of its own even when the selected agent has
+  # not reviewed the head, so only a head with neither a fresh review nor a handoff keeps waiting here; the
+  # head-check, mergeability and handoff gates below still apply.
+  if [[ "${fresh}" != 'true' \
+    && "$(wait_ar_jq_status "$status" '.human_review_requested // false')" != 'true' ]]; then
     printf '%s\n' "${status}"
     return 2
   fi
@@ -1144,7 +1148,7 @@ cmd_check() {
   if [[ "$(wait_ar_jq_status "$status" '.human_review_requested // false')" == 'true' ]]; then
     printf '%s\n' "${status}"
     printf 'wait-for-agent-review: %s asks for a human review of head %s (not an approval)\n' \
-      "${AGENT_REVIEW_AGENT:-copilot}" "${head:0:7}" >&2
+      "$(wait_ar_jq_status "$status" '.human_review_reviewer // empty')" "${head:0:7}" >&2
     return 16
   fi
   if [[ "${agent_empty}" != 'true' ]]; then
@@ -1778,8 +1782,11 @@ cmd_loop_nothing_outstanding() {
   fi
   # Also block while a CodeRabbit workflow is actively running (even if wait list
   # was cleared by a stale prior-head signal).
+  # A cached exhaustion (a rate-limit cooldown counts as one) does not mean no review is running: when
+  # stopping for a human-review handoff (allow_rate_limited_coderabbit=1) a live pending check still blocks.
   if agent_review_reviewers_is_enabled coderabbit "${repo}" \
-    && ! agent_review_agent_quota_exhausted_for_agent 'coderabbit' \
+    && { [[ "${allow_rate_limited_coderabbit}" == 1 ]] \
+      || ! agent_review_agent_quota_exhausted_for_agent 'coderabbit'; } \
     && agent_review_named_pr_check_is_pending "${repo}" "${pr}" 'CodeRabbit'; then
     return 1
   fi
@@ -3012,6 +3019,11 @@ cmd_loop_silent_status_ready() {
   # A head check that reported findings or failed to run is not silence: its comments may not have landed yet.
   if [[ "$(wait_ar_jq_status "${status}" '.head_check_findings // false')" == 'true' ]] \
     || [[ "$(wait_ar_jq_status "${status}" '.head_check_error // false')" == 'true' ]]; then
+    return 1
+  fi
+  # A verdict that hands the head to a human (#968) is not silence either: it must reach the handoff stop, not an
+  # emailed success.
+  if [[ "$(wait_ar_jq_status "${status}" '.human_review_requested // false')" == 'true' ]]; then
     return 1
   fi
   return 0

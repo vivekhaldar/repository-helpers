@@ -542,6 +542,67 @@ assert_contains 'real cmd_loop records HUMAN_REVIEW_REQUESTED stop reason' "$out
 assert_not_contains 'real cmd_loop stops before CodeRabbit cooldown sleep' "$out" 'WRONG_COOLDOWN_SLEEP'
 assert_not_contains 'real cmd_loop makes no unexpected gh call' "$out" 'UNEXPECTED_GH_CALL'
 
+printf '\n=== review follow-ups: handoff vs freshness, live CodeRabbit check and silent signoff ===\n'
+stale_status="$(jq '.fresh_review_on_head = false' <<<"${status_json}")"
+out="$(STATUS="${stale_status}" SNAP_FILE="${snap_closer}" AGENT_REVIEW_ISSUE_COMMENTS_PREFETCH='[]' bash -c '
+  set -uo pipefail
+  source "$1"
+  agent_review_load_agent_profile copilot
+  AGENT_REVIEW_AGENT=coderabbit
+  agent_review_graphql_pr_snapshot() { cat "$SNAP_FILE"; }
+  agent_review_status_json_from_snapshot() { printf "%s" "$STATUS"; }
+  agent_review_pending_thread_count_from_snapshot() { printf "0"; }
+  agent_review_pr_hold_state() { printf "false"; }
+  rc=0
+  cmd_check o/r 42 || rc=$?
+  printf "rc=%s\n" "${rc}"' _ "${wait_script}" 2>&1)"
+assert_contains 'cmd_check still exits 16 when the head is not fresh but a reviewer asked for a human' "$out" 'rc=16'
+assert_contains 'cmd_check names the reviewer that asked, not the selected agent' "$out" 'copilot asks for a human review'
+
+plain_stale="$(jq '.fresh_review_on_head = false | .human_review_requested = false' <<<"${status_json}")"
+out="$(STATUS="${plain_stale}" SNAP_FILE="${snap_closer}" AGENT_REVIEW_ISSUE_COMMENTS_PREFETCH='[]' bash -c '
+  set -uo pipefail
+  source "$1"
+  agent_review_load_agent_profile copilot
+  agent_review_graphql_pr_snapshot() { cat "$SNAP_FILE"; }
+  agent_review_status_json_from_snapshot() { printf "%s" "$STATUS"; }
+  agent_review_pending_thread_count_from_snapshot() { printf "0"; }
+  agent_review_pr_hold_state() { printf "false"; }
+  rc=0
+  cmd_check o/r 42 || rc=$?
+  printf "rc=%s\n" "${rc}"' _ "${wait_script}" 2>&1)"
+assert_contains 'cmd_check still exits 2 for a stale head with no handoff' "$out" 'rc=2'
+
+out="$(bash -c '
+  set -uo pipefail
+  source "$1"
+  cmd_loop_ready_for_idle_wait() { return 0; }
+  agent_review_reviewers_is_disabled() { return 1; }
+  agent_review_agent_signed_off_on_head() { return 0; }
+  agent_review_reviewers_is_enabled() { return 0; }
+  agent_review_agent_quota_exhausted_for_agent() { return 0; }
+  agent_review_named_pr_check_is_pending() { return 0; }
+  rc=0
+  cmd_loop_nothing_outstanding o/r 42 "{}" snap abc1234567890 0 1 || rc=$?
+  printf "rc=%s\n" "${rc}"' _ "${wait_script}" 2>&1)"
+assert_contains 'a live pending CodeRabbit check blocks the handoff even with cached quota exhaustion' "$out" 'rc=1'
+
+silent_ok='{"head_sha":"abc","ci_ready":true,"merge_ready":true,"head_reviewed":true,"pending_threads":0}'
+out="$(bash -c '
+  set -uo pipefail
+  source "$1"
+  rc=0
+  cmd_loop_silent_status_ready "$2" abc || rc=$?
+  printf "rc=%s\n" "${rc}"' _ "${wait_script}" "${silent_ok}" 2>&1)"
+assert_contains 'silent signoff accepts a reviewed head with no handoff' "$out" 'rc=0'
+out="$(bash -c '
+  set -uo pipefail
+  source "$1"
+  rc=0
+  cmd_loop_silent_status_ready "$2" abc || rc=$?
+  printf "rc=%s\n" "${rc}"' _ "${wait_script}" "$(jq '.human_review_requested = true' <<<"${silent_ok}")" 2>&1)"
+assert_contains 'silent signoff refuses a head a reviewer handed to a human' "$out" 'rc=1'
+
 printf '\n=== wait message does not blame CodeRabbit when CodeRabbit is inactive ===\n'
 assert_contains 'cmd_loop guards CodeRabbit wait message with coderabbit_active == 1' \
   "$(grep -n -C 3 'waiting for CodeRabbit workflow' "${wait_script}")" 'elif (( coderabbit_active == 1 )); then'

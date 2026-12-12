@@ -950,6 +950,13 @@ agent_review_human_review_by_any_agent() {
   return 1
 }
 
+# Which configured agent reviewed <head> (repository-helpers#742): prints "<agent><TAB><true|false>" (the
+# second field is whether that review is clean) for the agent with a completed review of the head,
+# trying the status agent first and then the other reviewers the repo enables. A clean review wins over an
+# earlier one with findings (a later reviewer's sign-off is not hidden); when none is clean, the first
+# reviewer is reported. Prints nothing when no agent has reviewed. The status agent is the quota-chain
+# pick, which is not necessarily the agent that reviewed: CodeRabbit can have reviewed a head while the
+# chain, with its quota exhausted, selected Copilot.
 agent_review_head_review_by_any_agent() {
   local -r snapshot="$1"
   local -r head="$2"
@@ -1831,7 +1838,8 @@ agent_review_status_json_from_snapshot() {
   local threads_json human_open_json human_threads_json head_check_complete_json
   local request_visible wait_reason agents_json
   local coderabbit_rate_limited coderabbit_retry_after last_reviewed_sha head_reviewed head_review_clean
-  local head_reviewed_by reviewer_line human_review_requested human_review_summary
+  local head_reviewed_by reviewer_line human_review_requested human_review_reviewer human_review_summary
+  local human_review_line
 
   agent_review_assert_reviews_complete "${snapshot}"
   head="$(ar_runner_jq_file "agent-review status head sha" "${snapshot}" -r '.data.repository.pullRequest.headRefOid')"
@@ -1936,7 +1944,7 @@ agent_review_status_json_from_snapshot() {
   human_review_requested=false
   human_review_reviewer=''
   human_review_summary=''
-  local human_review_line=''
+  human_review_line=''
   if human_review_line="$(agent_review_human_review_by_any_agent "${snapshot}" "${head}" "${repo}" "${pr}")" \
     && [[ -n "${human_review_line}" ]]; then
     IFS=$'\t' read -r human_review_reviewer human_review_summary <<<"${human_review_line}"
