@@ -351,4 +351,13 @@ out="$(probe_run "${pipe_home}")" || rc=$?
 assert_eq 'a failed pipeline in dep-updater.env exits 1 in auto mode' "${rc}" '1'
 assert_contains 'a failed pipeline in dep-updater.env reports config load failure' "${out}" 'Could not load SMTP configuration from'
 
+unset_home="${work_dir}/nounset-dep-env-home"
+mkdir -p "${unset_home}/.config"
+# shellcheck disable=SC2016  # the file must contain the literal parameter expansion
+printf 'DEP_UPDATER_SMTP_HOST="${AGENT_REVIEW_TEST_UNSET_VARIABLE}"\n:\n' >"${unset_home}/.config/dep-updater.env"
+rc=0
+out="$(probe_run "${unset_home}")" || rc=$?
+assert_eq 'an unset variable in dep-updater.env exits 1 in auto mode' "${rc}" '1'
+assert_contains 'an unset variable in dep-updater.env reports config load failure, not a bare unbound variable error' "${out}" 'Could not load SMTP configuration from'
+
 test_summary
