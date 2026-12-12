@@ -360,7 +360,7 @@ out="$(probe_run "${unset_home}")" || rc=$?
 assert_eq 'an unset variable in dep-updater.env exits 1 in auto mode' "${rc}" '1'
 assert_contains 'an unset variable in dep-updater.env reports config load failure, not a bare unbound variable error' "${out}" 'Could not load SMTP configuration from'
 
-printf '\n=== a failed terminal write is reported as a failed delivery ===\n'
+printf '\n=== a failed terminal write (stderr closed, portable to macOS) is reported as a failed delivery ===\n'
 rc=0
 # shellcheck disable=SC2016  # inner bash receives library paths as positional arguments
 out="$(
@@ -368,7 +368,7 @@ out="$(
     set -uo pipefail
     source "$1"
     source "$2"
-    if agent_review_email_send_plain "test subject" "test body" 2>/dev/full; then
+    if agent_review_email_send_plain "test subject" "test body" 2>&-; then
       echo "delivery reported ok"
     else
       echo "delivery reported failed"
