@@ -2358,6 +2358,30 @@ cmd_loop_silent_head_retry_after() {
   return 0
 }
 
+# cmd_loop_try_human_review_stop <repo> <pr> <head> <snapshot> — when an enabled reviewer has handed HEAD to a human
+# (#968), stop for it: returns the stop's exit code (16), or 1 when there is nothing to stop for yet. The status read
+# uses a strict comment fetch so a failed read can never look like "nothing unanswered" (the read failing means keep
+# waiting, never stop).
+cmd_loop_try_human_review_stop() {
+  local -r repo="$1"
+  local -r pr="$2"
+  local -r head="$3"
+  local -r snapshot="$4"
+  local comments_json status stop_exit
+
+  agent_review_human_review_by_any_agent "${snapshot}" "${head}" "${repo}" "${pr}" >/dev/null 2>&1 || return 1
+  if ! comments_json="$(agent_review_pr_issue_comments_json_strict "${repo}" "${pr}" 2>/dev/null)"; then
+    return 1
+  fi
+  status="$(AGENT_REVIEW_ISSUE_COMMENTS_PREFETCH="${comments_json}" cmd_status "${repo}" "${pr}" 2>/dev/null || true)"
+  if [[ -z "${status}" ]] || [[ "$(wait_ar_jq_status "${status}" '.human_review_requested // false')" != 'true' ]]; then
+    return 1
+  fi
+  stop_exit=0
+  cmd_loop_stop_for_human_review "${repo}" "${pr}" "${head}" "${snapshot}" "${status}" || stop_exit=$?
+  return "${stop_exit}"
+}
+
 # Sleep until CodeRabbit retry_after (if any), then wait for automatic on-push review.
 # Ordinary "@coderabbitai review" is never posted. After cooldown +
 # AGENT_REVIEW_CODERABBIT_POST_COOLDOWN_GRACE (default 60s), if still no review on head,
@@ -2373,7 +2397,7 @@ cmd_loop_handle_coderabbit_rate_limit() {
   local snapshot="${4:-}"
   local saved_agent retry_after remaining sleep_s retry_epoch now_epoch grace_s grace_remaining
   local profiles_dir coderabbit_profile _owner _name sent_rc exhausted_reason give_exit snapshot_head
-  local poll_s pending_exit provisional_retry request_rc
+  local poll_s pending_exit provisional_retry request_rc handoff_exit
   local head_status head_state head_state_epoch fallback_wait_s fallback_epoch
 
   if [[ -n "${snapshot}" ]] \
@@ -2496,6 +2520,15 @@ cmd_loop_handle_coderabbit_rate_limit() {
       if cmd_loop_stop_if_held "${repo}" "${pr}"; then
         agent_review_loop_wait_remove 'coderabbit' || true
         return 14
+      fi
+      # A reviewer that hands the head to a human during the cooldown ends it too (#968): a closer-look verdict is
+      # not a sign-off, so without this the operator hears about it only when the cooldown expires.
+      if [[ -n "${snapshot}" ]]; then
+        handoff_exit=0
+        cmd_loop_try_human_review_stop "${repo}" "${pr}" "${head}" "${snapshot}" || handoff_exit=$?
+        if (( handoff_exit != 1 )); then
+          return "${handoff_exit}"
+        fi
       fi
       remaining="$(agent_review_agent_quota_seconds_until_retry_for_agent 'coderabbit' || true)"
       if [[ -z "${remaining}" ]]; then
@@ -3350,6 +3383,13 @@ cmd_loop_stop_for_human_review() {
     || [[ "$(wait_ar_jq_status "${status}" '.head_check_error // false')" == 'true' ]]; then
     return 1
   fi
+  # Bugbot is triggered by a comment, so it can be running with no review request to track: look at its check.
+  if agent_review_reviewers_is_enabled bugbot "${repo}" \
+    && agent_review_named_pr_check_is_pending "${repo}" "${pr}" 'Cursor Bugbot'; then
+    printf 'wait-for-agent-review loop: head %s: a human review is asked for, but the Bugbot check is still running\n' \
+      "${head:0:7}" >&2
+    return 1
+  fi
   cmd_loop_track_outstanding_agent_reviews "${repo}" "${pr}" "${head}" "${snapshot}"
   cmd_loop_refresh_waiting_agents "${repo}" "${pr}" "${head}" "${snapshot}"
   if ! cmd_loop_nothing_outstanding "${repo}" "${pr}" "${status}" "${snapshot}" "${head}" 1 1; then
@@ -3640,15 +3680,10 @@ cmd_loop() {
     # If an enabled reviewer has already handed HEAD to a human (e.g., Copilot "Needs a closer look" with no
     # open issues, #968), stop before entering a CodeRabbit cooldown wait so a rate-limited CodeRabbit cannot
     # stall the handoff. Still defer if another reviewer is actively running or requested on HEAD.
-    if agent_review_human_review_by_any_agent "${snapshot}" "${head}" "${repo}" "${pr}" >/dev/null 2>&1; then
-      status="$(cmd_status "${repo}" "${pr}" 2>/dev/null || true)"
-      if [[ -n "${status}" ]] && [[ "$(wait_ar_jq_status "${status}" '.human_review_requested // false')" == 'true' ]]; then
-        stop_exit=0
-        cmd_loop_stop_for_human_review "${repo}" "${pr}" "${head}" "${snapshot}" "${status}" || stop_exit=$?
-        if (( stop_exit != 1 )); then
-          return "${stop_exit}"
-        fi
-      fi
+    stop_exit=0
+    cmd_loop_try_human_review_stop "${repo}" "${pr}" "${head}" "${snapshot}" || stop_exit=$?
+    if (( stop_exit != 1 )); then
+      return "${stop_exit}"
     fi
     rate_exit=1
     if (( coderabbit_active == 1 )); then
@@ -3663,6 +3698,9 @@ cmd_loop() {
     fi
     if (( rate_exit == 14 )); then
       return 14
+    fi
+    if (( rate_exit == 16 )); then
+      return 16
     fi
     if (( rate_exit == 0 )); then
       continue

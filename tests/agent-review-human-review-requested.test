@@ -318,7 +318,7 @@ jq --arg body "$(<"${closer_no_issues}")" '{
 
 status_cr_active="$(AGENT_REVIEW_VIEWER_LOGIN=tester AGENT_REVIEW_ISSUE_COMMENTS_PREFETCH='[]' bash -c "set -uo pipefail
   source '${lib}'
-  agent_review_load_agent_profile coderabbit
+  agent_review_use_agent coderabbit
   agent_review_reviewers_is_enabled() {
     case \"\$1\" in
       coderabbit|copilot) return 0 ;;
@@ -346,6 +346,8 @@ status_cr_active="$(AGENT_REVIEW_VIEWER_LOGIN=tester AGENT_REVIEW_ISSUE_COMMENTS
   snap=\"\$(cat '${snap_cr_signed_copilot_closer}')\"
   agent_review_status_json_from_snapshot \"\${snap}\" o/r 42" 2>"${status_err}")"
 assert_not_contains 'status fixture 3 makes no unexpected gh call' "$(cat "${status_err}")" 'UNEXPECTED_GH_CALL'
+assert_contains 'the fixture really selects CodeRabbit as the status agent' \
+  "$(jq -r '.agent // .agent_id // empty' <<<"${status_cr_active}")" 'coderabbit'
 assert_contains 'CodeRabbit-selected status detects Copilot human_review_requested=true' \
   "$(jq -r '.human_review_requested' <<<"${status_cr_active}")" 'true'
 assert_contains 'CodeRabbit-selected status preserves human_review_reviewer=copilot' \
@@ -518,6 +520,7 @@ out="$(STATUS="${status_json}" SNAP_FILE="${snap_closer}" bash -c '
   agent_review_coderabbit_quota_probe_recent_comments() { return 1; }
   agent_review_coderabbit_head_state() { printf "rate_limited"; }
   agent_review_pr_issue_comments_json() { printf "[]"; }
+  agent_review_pr_issue_comments_json_strict() { printf "[]"; }
   agent_review_coderabbit_full_review_status_from_comments() {
     printf "rate_limited\t1\t%s\t%s\n" "$(($(date +%s) + 600))" "$(date +%s)"
   }
@@ -602,6 +605,82 @@ out="$(bash -c '
   cmd_loop_silent_status_ready "$2" abc || rc=$?
   printf "rc=%s\n" "${rc}"' _ "${wait_script}" "$(jq '.human_review_requested = true' <<<"${silent_ok}")" 2>&1)"
 assert_contains 'silent signoff refuses a head a reviewer handed to a human' "$out" 'rc=1'
+
+printf '\n=== review follow-ups 2: strict read, cooldown handoff and a running Bugbot ===\n'
+# A failed strict comment read is "cannot tell": the handoff must keep waiting, never stop.
+out="$(STATUS="${status_json}" SNAP_FILE="${snap_closer}" bash -c '
+  set -uo pipefail
+  source "$1"
+  agent_review_use_agent copilot
+  agent_review_human_review_by_any_agent() { printf "copilot\tsummary\n"; }
+  agent_review_pr_issue_comments_json_strict() { return 1; }
+  cmd_status() { printf "%s" "$STATUS"; }
+  cmd_loop_stop_for_human_review() { echo "WRONG_STOP"; return 16; }
+  rc=0
+  cmd_loop_try_human_review_stop o/r 42 abc1234567890 snap || rc=$?
+  printf "rc=%s\n" "${rc}"' _ "${wait_script}" 2>&1)"
+assert_contains 'a failed strict comment read keeps the handoff waiting' "$out" 'rc=1'
+assert_not_contains 'a failed strict comment read does not stop for a human' "$out" 'WRONG_STOP'
+
+prefetch_file="$(mktemp)"
+out="$(STATUS="${status_json}" PF="${prefetch_file}" bash -c '
+  set -uo pipefail
+  source "$1"
+  agent_review_use_agent copilot
+  agent_review_human_review_by_any_agent() { printf "copilot\tsummary\n"; }
+  agent_review_pr_issue_comments_json_strict() { printf "[]"; }
+  cmd_status() { echo "PREFETCH=${AGENT_REVIEW_ISSUE_COMMENTS_PREFETCH:-unset}" >>"$PF"; printf "%s" "$STATUS"; }
+  cmd_loop_stop_for_human_review() { echo "STOPPED"; return 16; }
+  rc=0
+  cmd_loop_try_human_review_stop o/r 42 abc1234567890 snap || rc=$?
+  printf "rc=%s\n" "${rc}"' _ "${wait_script}" 2>&1)"
+assert_contains 'the handoff stop passes through when the strict read succeeds' "$out" 'rc=16'
+assert_contains 'the status read is given the strictly fetched comments' "$(cat "${prefetch_file}")" 'PREFETCH=[]'
+rm --force "${prefetch_file}"
+
+# Bugbot is comment-triggered: a running check blocks the handoff even with nothing tracked.
+out="$(STATUS="${status_json}" bash -c '
+  set -uo pipefail
+  source "$1"
+  agent_review_reviewers_is_enabled() { [[ "$1" == bugbot ]]; }
+  agent_review_named_pr_check_is_pending() { [[ "$3" == "Cursor Bugbot" ]]; }
+  cmd_loop_track_outstanding_agent_reviews() { :; }
+  cmd_loop_refresh_waiting_agents() { :; }
+  cmd_loop_nothing_outstanding() { return 0; }
+  rc=0
+  cmd_loop_stop_for_human_review o/r 42 abc1234567890 snap "$STATUS" || rc=$?
+  printf "rc=%s\n" "${rc}"' _ "${wait_script}" 2>&1)"
+assert_contains 'a running Bugbot check blocks the human-review stop' "$out" 'rc=1'
+assert_contains 'the wait says Bugbot is still running' "$out" 'the Bugbot check is still running'
+
+# The cooldown poll stops for a handoff instead of sleeping the cooldown out.
+out="$(bash -c '
+  set -uo pipefail
+  source "$1"
+  agent_review_use_agent copilot
+  agent_review_reviewers_is_enabled() { return 0; }
+  agent_review_agent_signed_off_on_head() { return 1; }
+  agent_review_agent_quota_cache_retry_after_for_agent() { printf "2099-01-01T00:00:00Z"; }
+  agent_review_coderabbit_head_status() { printf "rate_limited\t0\n"; }
+  agent_review_agent_quota_rate_limited_for_agent() { return 0; }
+  agent_review_agent_quota_seconds_until_retry_for_agent() { printf "3600"; }
+  agent_review_pr_is_merged() { return 1; }
+  agent_review_repo_parts() { printf "o r\n"; }
+  agent_review_graphql_pr_snapshot() { printf "{}"; }
+  agent_review_abort_if_pending_threads() { return 0; }
+  cmd_loop_stop_if_held() { return 1; }
+  agent_review_loop_wait_remove() { :; }
+  agent_review_loop_wait_add() { :; }
+  cmd_loop_try_human_review_stop() { echo "HANDOFF_CHECKED"; return 16; }
+  run_command() { echo "WRONG_COOLDOWN_SLEEP"; agent_review_agent_quota_rate_limited_for_agent() { return 1; }; }
+  rc=0
+  cmd_loop_handle_coderabbit_rate_limit o/r 42 abc1234567890 "{}" || rc=$?
+  printf "rc=%s\n" "${rc}"' _ "${wait_script}" 2>&1)"
+assert_contains 'the cooldown poll stops with exit 16 when a reviewer handed the head to a human' "$out" 'rc=16'
+assert_contains 'the cooldown poll checked for the handoff' "$out" 'HANDOFF_CHECKED'
+assert_not_contains 'the cooldown poll does not sleep the cooldown out' "$out" 'WRONG_COOLDOWN_SLEEP'
+assert_contains 'the loop propagates a handoff stop from the cooldown' \
+  "$(rg -n -A1 'rate_exit == 16' "${wait_script}")" 'return 16'
 
 printf '\n=== wait message does not blame CodeRabbit when CodeRabbit is inactive ===\n'
 assert_contains 'cmd_loop guards CodeRabbit wait message with coderabbit_active == 1' \
